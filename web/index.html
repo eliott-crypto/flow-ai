@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/vendor/maplibre-gl.css">
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body data-scene="live">
   <header class="top">
     <div class="identity" aria-label="FLOW"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span></div>
     <div class="city-name"><b>Bangkok Operations</b><span>FLOW · กรุงเทพมหานคร</span></div>
@@ -31,6 +31,8 @@
     <aside class="left panel" aria-label="Map tools">
       <div class="panel-top"><h1>Layers</h1><button type="button" class="action" id="toggle-layers" aria-expanded="false">Layers</button></div>
       <div class="controls-section"><div id="layer-list"></div></div>
+      <div class="controls-section"><p id="traffic-layer-status" class="quiet">Checking traffic coverage…</p>
+        <p class="quiet map-provider">Purple dots are road reports. Red dots are reported crashes.</p></div>
       <details class="controls-section">
         <summary>Map view</summary>
         <div class="segmented" id="map-mode" aria-label="Basemap">
@@ -40,8 +42,9 @@
           <button class="action" id="tilt">Tilt map</button><button class="action" id="fit">Full metro</button>
         </div>
         <span id="imagery-status" class="tag">Loading streets</span>
+        <p class="map-provider"><button class="link-button" id="apple-view" hidden>Apple map preview</button> <a class="link-button" id="apple-maps" href="https://maps.apple.com/?ll=13.7563,100.5018&amp;z=11" target="_blank" rel="noopener">Open in Apple Maps ↗</a></p>
       </details>
-      <div class="controls-section last">
+      <div class="controls-section last scene-simulation">
         <div class="section-label">ANALYSIS AREA</div>
         <button class="action full" id="draw">Select map area</button>
         <button class="link-button" id="clear-area" hidden>Clear area</button>
@@ -51,33 +54,49 @@
     <div class="map-nav" aria-label="Map navigation">
       <button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-out" aria-label="Zoom out">−</button><button id="home" aria-label="Return to Bangkok overview">⌂</button>
     </div>
-    <aside class="right panel" aria-label="Intelligence desk">
+    <aside id="intelligence-desk" class="right panel" aria-label="Intelligence desk" data-workspace="live">
       <div class="overview-cards">
+        <section class="summary-card" aria-label="Observed Bangkok congestion">
+          <div class="summary-head"><h2>Bangkok congestion</h2><a class="tag" href="https://traffic.longdo.com/trafficindex" target="_blank" rel="noopener">Longdo</a></div>
+          <b id="observed-index">—</b> <small class="quiet" id="observed-index-time">Checking observations…</small>
+          <div id="observation-strip" aria-label="Current observations"></div>
+        </section>
         <section class="summary-card" aria-label="City status">
           <div class="summary-head"><h2>City status</h2><span class="tag synthetic">Simulation</span></div>
           <div class="score-layout"><div><strong id="city-score">—</strong><span class="out-of"> / 100</span><small id="score-note">Network model</small></div>
           <svg id="city-trend" viewBox="0 0 130 48" aria-label="Simulated city status trend" role="img"><path id="trend-fill"></path><path id="trend-line"></path></svg></div>
         </section>
         <section class="summary-card map-status" aria-label="Simulated network metrics">
-          <div><small>Vehicles in motion</small><strong id="active-count">—</strong></div>
+          <div><small>Active model vehicles</small><strong id="active-count">—</strong></div>
           <div><small>Queued vehicles</small><strong id="queue-count">—</strong></div>
           <div><small>Open road links</small><strong id="open-count">—</strong></div>
           <div><small>Mean delay · sec/trip</small><strong id="delay-count">—</strong></div>
         </section>
+        <p class="quiet model-caption">Counts cover vehicles in the model. <span id="model-demand"></span></p>
       </div>
-      <div class="panel-top desk-title"><h2>Insights</h2><button id="sources" class="action compact">Sources</button></div>
+      <div class="panel-top desk-title"><h2>Bangkok map</h2><button id="open-live" class="action compact primary" aria-pressed="true">Live feeds</button><button id="open-simulation" class="action compact" aria-pressed="false">Simulation</button><button id="open-solutions" class="action compact primary scene-simulation" aria-pressed="false">Solutions</button><button id="sources" class="action compact">Sources</button></div>
       <nav id="tabs" class="tabs" aria-label="Workspaces"></nav>
+      <section id="camera-deck" aria-label="Street webcam player" hidden>
+        <div class="camera-deck-title"><b>Street webcams</b><button id="close-camera-deck" class="link-button" type="button" hidden>Close player</button></div>
+        <div id="webcam-choices"></div>
+        <div id="webcam-player" hidden></div>
+      </section>
       <div id="desk-content" class="desk-scroll"></div>
       <form id="analyst" class="analyst">
         <label for="question">ASK FLOW <span>LOCAL ANALYSIS</span></label>
         <div><input id="question" type="text" maxlength="150" placeholder="Compare Asok and Bang Na" autocomplete="off"><button class="action primary" type="submit">Ask</button></div>
       </form>
     </aside>
-    <div class="legend"><span><i class="c-busy"></i>Busy</span><span><i class="c-severe"></i>Severe</span><span><i class="c-closed"></i>Closed</span><span><i class="c-wet"></i>Flood</span><span><i class="c-route"></i>Priority route</span></div>
-    <div class="credits"><a id="street-credit" href="https://openfreemap.org/" target="_blank" rel="noopener" hidden>OpenFreeMap © OpenMapTiles</a><span id="coords">13.7640° N · 100.6290° E</span><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a><a hidden id="imagery-credit" href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">© Esri, Maxar, Earthstar Geographics and GIS User Community</a></div>
+    <div class="legend" aria-label="Map legend"><span id="model-legend" class="scene-simulation"><i class="c-moving"></i>Model · clear <i class="c-busy"></i>busy <i class="c-severe"></i>slow <i class="c-closed"></i>closed</span><span><i class="c-observed"></i>Reported incident</span><span><i class="c-camera-feed"></i>Camera</span><span class="scene-simulation"><i class="c-wet"></i>Flood scenario</span><span id="speed-legend" hidden>TomTom speeds · green: flowing · red: slow</span></div>
+    <div class="credits"><a id="street-credit" href="https://openfreemap.org/" target="_blank" rel="noopener" hidden>OpenFreeMap © OpenMapTiles</a><span id="coords">13.7640° N · 100.6290° E</span><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a><a id="traffic-credit" href="https://www.tomtom.com/" target="_blank" rel="noopener" hidden>© TomTom</a><a hidden id="imagery-credit" href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">© Esri, Maxar, Earthstar Geographics and GIS User Community</a></div>
     <div id="toast" role="status" hidden></div>
   </main>
   <footer class="bottom">
+    <div class="live-status">
+      <span class="tag" id="feed-health">Checking live feeds</span>
+      <span class="quiet" id="live-check-time">Waiting for provider readings</span>
+      <button id="check-feeds" class="action compact" type="button">Check feeds</button>
+    </div>
     <div class="playback">
       <button id="play" class="action compact" aria-label="Pause simulation">Pause</button><button id="reset" class="action compact">Reset</button>
       <label for="speed" class="sr-only">Playback speed</label><select id="speed"><option value="1">1×</option><option value="5" selected>5×</option><option value="10">10×</option><option value="30">30×</option><option value="60">60×</option></select>

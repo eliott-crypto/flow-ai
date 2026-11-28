@@ -1,5 +1,6 @@
-import { cameras, facility, featureCollection, floodGeometry, lineFeature, METRO_BOUNDS, METRO_CENTER,
+import { cameras, facility, featureCollection, floodGeometry, lineFeature, MAP_BOUNDS, METRO_BOUNDS, METRO_CENTER,
   pointFeature, polygonFeature, roadsForMap, sites, zones } from './geography.mjs';
+import { observations, observationStatus } from './observations.mjs';
 
 const EMPTY = featureCollection([]);
 const colors = { cyan: '#087c90', amber: '#e6a017', red: '#da2946', blue: '#337fec', lime: '#428e62' };
@@ -9,18 +10,64 @@ const streetColors = {
 };
 
 const dynamicColor = ['match', ['get', 'level'],
-  'closed', colors.red, 'severe', '#ff8d64', 'busy', colors.amber, 'wet', colors.blue, colors.cyan];
+  'closed', colors.red, 'severe', '#d62935', 'busy', '#ed920f', 'wet', colors.blue, '#148553'];
+const roadNeutral = ['match', ['get', 'rank'], 1, '#738b93', 2, '#a5b2b5', '#b4c0c9'];
+const roadFlow = ['match', ['get', 'rank'], 1, '#168350', 2, '#36a268', '#77ba8b'];
 
 const source = (data = EMPTY) => ({ type: 'geojson', data });
 const show = (yes) => yes ? 'visible' : 'none';
 const boundsFromPoints = (a, b) => [Math.min(a.lng, b.lng), Math.min(a.lat, b.lat), Math.max(a.lng, b.lng), Math.max(a.lat, b.lat)];
+const observationKeys = Object.keys(observations);
+const observationLayer = key => 'observation-' + key;
+const scenarioLayers = {
+  'busy-roads': 'traffic', 'closed-roads': 'traffic', 'flood-fill': 'water', 'flood-line': 'water',
+  'vehicle-points': 'vehicles', 'mission-halo': null, 'mission-line': null,
+};
+
+function observedLayer(key) {
+  const id = observationLayer(key);
+  if (key === 'aircraft') {
+    return { id, source: id, type: 'symbol', layout: {
+      visibility: 'none', 'icon-image': 'aircraft-icon', 'icon-allow-overlap': true,
+      'icon-rotate': ['get', 'heading'], 'icon-rotation-alignment': 'map', 'icon-size': 0.8,
+    }, paint: { 'icon-opacity': ['case', ['get', 'fresh'], 1, 0.42] } };
+  }
+  return { id, source: id, type: 'circle', layout: { visibility: 'none' }, paint: {
+    'circle-color': ['case', ['get', 'alert'], '#bc3348', observations[key].color],
+    'circle-opacity': ['case', ['get', 'fresh'], 0.95, 0.35],
+    'circle-radius': ['case', ['get', 'alert'], 7, 4.5],
+    'circle-stroke-color': '#fff', 'circle-stroke-width': 1.4,
+  } };
+}
+
+function aircraftIcon() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 28;
+  const ctx = canvas.getContext('2d');
+  ctx.beginPath();
+  ctx.moveTo(14, 2);
+  ctx.lineTo(25, 24);
+  ctx.lineTo(14, 19);
+  ctx.lineTo(3, 24);
+  ctx.closePath();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 4;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+  ctx.fillStyle = observations.aircraft.color;
+  ctx.fill();
+  return ctx.getImageData(0, 0, 28, 28);
+}
 
 export class CityMap {
   constructor(extract, callbacks, streetStyle) {
     this.extract = extract;
     this.callbacks = callbacks;
+    this.simulation = false;
     this.roadStates = new Map();
-    this.visible = { roads: true, traffic: true, water: true, issues: true, cameras: true, sites: true, vehicles: true, risk: false, weather: false, gauges: false, canals: false, river: false, rain: false, reports: false };
+    this.visible = { roads: true, traffic: true, water: true, issues: true, cameras: true, sites: true, vehicles: true, risk: false, weather: false, gauges: false };
+    this.visible.incidents = true;
+    this.visible.speeds = false;
     this.mode = 'street';
     const streetLayers = (streetStyle?.layers ?? []).map(layer => streetColors[layer.id]
       ? { ...layer, paint: { ...layer.paint, ...streetColors[layer.id] } } : layer);
@@ -38,7 +85,7 @@ export class CityMap {
 
     this.map = new window.maplibregl.Map({
       container: 'map', center: METRO_CENTER, zoom: 10.55, pitch: 0, maxPitch: 67, minZoom: 9.3, maxZoom: 19,
-      maxBounds: [[100.02, 13.19], [101.25, 14.17]], renderWorldCopies: false, attributionControl: false,
+      maxBounds: MAP_BOUNDS, renderWorldCopies: false, attributionControl: false,
       style: {
         version: 8,
         ...(streetStyle?.glyphs && { glyphs: streetStyle.glyphs }),
@@ -51,7 +98,10 @@ export class CityMap {
             attribution: '<a href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">Imagery © Esri and contributors</a>',
           },
           roads: { ...source(roadsForMap(extract)), tolerance: 0.35 },
-          flow: source(), flood: source(), positions: source(), selection: source(), mission: source(), roi: source(), gauges: source(),
+          'traffic-tiles': { type: 'raster', tiles: [location.origin + '/api/traffic-tiles/{z}/{x}/{y}.png'], tileSize: 256, minzoom: 9, maxzoom: 17 },
+          'street-cameras': source(), 'street-incidents': source(), 'street-inventory': source(),
+          flow: source(), flood: source(), positions: source(), selection: source(), mission: source(), roi: source(), gauges: source(), 'live-route': source(),
+          ...Object.fromEntries(observationKeys.map(key => [observationLayer(key), source()])),
         },
         layers: [
           { id: 'ground', type: 'background', paint: { 'background-color': '#edf1f4' } },
@@ -60,16 +110,18 @@ export class CityMap {
           { id: 'flood-fill', type: 'fill', source: 'flood', paint: { 'fill-color': '#377be7', 'fill-opacity': 0.22 } },
           { id: 'flood-line', type: 'line', source: 'flood', paint: { 'line-color': colors.blue, 'line-width': 1.65, 'line-dasharray': [3, 2] } },
           { id: 'roads', type: 'line', source: 'roads', layout: { 'line-join': 'round' }, paint: {
-            'line-width': ['interpolate', ['linear'], ['zoom'], 9, 0.38, 12, 0.8, 15, 1.35, 18, 2.2],
-            'line-color': ['match', ['get', 'rank'], 1, '#64a884', 2, '#94b6a6', '#aab8c4'],
-            'line-opacity': ['interpolate', ['linear'], ['zoom'], 9, 0.23, 13, 0.53, 17, 0.64],
+            'line-width': ['interpolate', ['linear'], ['zoom'], 9, 0.7, 12, 1.3, 15, 2.1, 18, 3.5],
+            'line-color': roadNeutral,
+            'line-opacity': ['match', ['get', 'rank'], 1, 0.88, 2, 0.77, 0.50],
           } },
           { id: 'road-hit', type: 'line', source: 'roads', paint: { 'line-color': '#111418', 'line-width': 11, 'line-opacity': 0.001 } },
           { id: 'busy-roads', type: 'line', source: 'flow', filter: ['!=', ['get', 'level'], 'closed'],
             layout: { 'line-join': 'round' }, paint: { 'line-color': dynamicColor,
-              'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.1, 14, 2.25, 17, 3.4], 'line-opacity': 0.91 } },
+              'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.85, 14, 3.5, 17, 4.75], 'line-opacity': 0.96 } },
           { id: 'closed-roads', type: 'line', source: 'flow', filter: ['==', ['get', 'level'], 'closed'],
-            paint: { 'line-color': colors.red, 'line-width': 2.7, 'line-dasharray': [2, 1] } },
+            paint: { 'line-color': '#791b42', 'line-width': 3.2, 'line-dasharray': [2, 1] } },
+          { id: 'observed-speeds', type: 'raster', source: 'traffic-tiles', layout: { visibility: 'none' },
+            paint: { 'raster-opacity': 0.94, 'raster-fade-duration': 0 } },
           { id: 'vehicle-points', type: 'circle', source: 'positions', paint: {
             'circle-radius': ['match', ['get', 'kind'], 'emergency', 6, 'bus', 3.1, 'motorcycle', 2.25, 2],
             'circle-color': ['match', ['get', 'kind'], 'emergency', colors.cyan, 'bus', colors.blue, 'motorcycle', colors.amber, '#e0eff3'],
@@ -78,6 +130,8 @@ export class CityMap {
           { id: 'mission-halo', type: 'line', source: 'mission', paint: { 'line-color': colors.cyan, 'line-width': 8, 'line-opacity': 0.23 } },
           { id: 'mission-line', type: 'line', source: 'mission', paint: { 'line-color': colors.cyan, 'line-width': 3 } },
           { id: 'selected-road', type: 'line', source: 'selection', paint: { 'line-color': '#fff8df', 'line-width': 4 } },
+          { id: 'live-route-halo', type: 'line', source: 'live-route', paint: { 'line-color': '#fff', 'line-width': 8, 'line-opacity': 0.85 } },
+          { id: 'live-route-line', type: 'line', source: 'live-route', paint: { 'line-color': '#135dce', 'line-width': 4.5 } },
           { id: 'roi-fill', type: 'fill', source: 'roi', paint: { 'fill-color': '#67d6d8', 'fill-opacity': 0.15 } },
           { id: 'roi-outline', type: 'line', source: 'roi', paint: { 'line-color': colors.cyan, 'line-width': 1.8, 'line-dasharray': [3, 1.8] } },
           { id: 'road-gauges', type: 'circle', source: 'gauges', layout: { visibility: 'none' }, paint: {
@@ -85,12 +139,26 @@ export class CityMap {
             'circle-radius': ['match', ['get', 'level'], 'water', 6, 4],
             'circle-stroke-color': '#fff', 'circle-stroke-width': 1.5,
           } },
+          { id: 'street-cameras', type: 'circle', source: 'street-cameras', paint: {
+            'circle-color': ['case', ['get', 'snapshot'], '#087c90', '#788695'],
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 4.5, 15, 7],
+            'circle-stroke-color': '#fff', 'circle-stroke-width': 1.7,
+          } },
+          { id: 'street-incidents', type: 'circle', source: 'street-incidents', paint: {
+            'circle-color': ['case', ['get', 'crash'], '#bd3043', '#8541b8'],
+            'circle-radius': 7, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2,
+          } },
+          { id: 'street-inventory', type: 'circle', source: 'street-inventory', layout: { visibility: 'none' }, paint: {
+            'circle-color': '#637488', 'circle-radius': 4, 'circle-stroke-color': '#fff', 'circle-stroke-width': 1,
+          } },
+          ...observationKeys.map(observedLayer),
         ],
       },
     });
 
     this.map.addControl(new window.maplibregl.ScaleControl({ maxWidth: 105, unit: 'metric' }), 'bottom-left');
     this.map.on('sourcedata', event => {
+      if (event.sourceId === 'traffic-tiles' && event.tile?.state === 'loaded' && this.visible.speeds) this.callbacks.speeds('loaded');
       if (event.sourceId === 'openmaptiles' && event.tile?.state === 'loaded' && !this.streetAvailable) {
         this.streetAvailable = true;
         if (this.mode === 'street') this.callbacks.imagery('street');
@@ -101,18 +169,22 @@ export class CityMap {
         if (this.mode === 'satellite' || this.mode === 'night') this.callbacks.imagery('satellite');
       }
     });
+    this.map.on('error', event => {
+      if (event.sourceId === 'traffic-tiles' && this.visible.speeds) this.callbacks.speeds('unavailable');
+    });
     this.map.on('load', () => {
       this.loaded = true;
+      this.map.addImage('aircraft-icon', aircraftIcon());
       this.initializeMarkers();
       this.fitMetro(0);
       this.applyMode(this.mode);
+      this.setSimulation(this.simulation);
       if (this.pending) this.update(this.pending);
       this.callbacks.ready();
     });
     this.map.on('moveend', () => {
       this.syncMarkers();
-      for (const [kind, readings] of Object.entries(this.popnixData ?? {})) this.showPopnix(kind, readings);
-      this.callbacks.viewport(this.viewport());
+      this.callbacks.viewport(this.viewport(), this.map.getCenter(), this.map.getZoom());
     });
     this.map.on('mousemove', event => {
       this.callbacks.cursor(event.lngLat);
@@ -136,6 +208,13 @@ export class CityMap {
         this.callbacks.scope(rect);
       }
       return;
+    }
+    const markers = ['street-incidents', 'street-cameras', 'street-inventory'].filter(id => this.visible[id.slice(7)]);
+    markers.push(...observationKeys.filter(key => this.visible[key]).map(observationLayer));
+    if (markers.length) {
+      const marker = this.map.queryRenderedFeatures(event.point, { layers: markers })[0];
+      if (marker?.layer.id.startsWith('observation-')) return this.callbacks.observation(marker.layer.id.slice(12), marker.properties.id);
+      if (marker) return this.callbacks[marker.layer.id === 'street-incidents' ? 'incident' : 'camera'](marker.properties.id);
     }
     if (this.visible.gauges) {
       const gauge = this.map.queryRenderedFeatures(
@@ -238,69 +317,105 @@ export class CityMap {
     const detail = this.map.getZoom() > 12.7;
     const bounds = this.map.getBounds();
     for (const [id, { button, at }] of this.markers) {
-      const layer = id.startsWith('area') ? 'issues' : id.startsWith('camera') ? 'cameras' : id.startsWith('weather') ? 'weather' : ['canals', 'river', 'rain', 'reports'].find(x => id.startsWith(x + '-')) ?? 'sites';
-      const visible = this.visible[layer] && (detail || (layer !== 'sites' && (!id.startsWith('camera') || id === 'camera-asok'))) && bounds.contains([at.lon, at.lat]);
+      const layer = id.startsWith('area') ? 'issues' : id.startsWith('camera') ? 'cameras' : id.startsWith('weather') ? 'weather' : 'sites';
+      const metro = layer !== 'sites' && (layer !== 'cameras' || id === 'camera-asok' || id === 'camera-vibhavadi');
+      const visible = this.visible[layer] && (layer !== 'issues' || this.simulation) && (detail || metro) && bounds.contains([at.lon, at.lat]);
       button.hidden = !visible;
+    }
+  }
+
+  setSimulation(enabled) {
+    this.simulation = enabled;
+    if (!this.loaded) return;
+    this.paintScenarioLayers();
+    this.syncMarkers();
+    if (!enabled) cancelAnimationFrame(this.vehicleAnimation);
+    if (this.pending) this.update(this.pending);
+  }
+
+  paintScenarioLayers() {
+    this.map.setPaintProperty('roads', 'line-color', this.simulation && this.visible.traffic && !this.visible.speeds ? roadFlow : roadNeutral);
+    for (const [layer, key] of Object.entries(scenarioLayers)) {
+      this.map.setLayoutProperty(layer, 'visibility', show(this.simulation && (key === null || this.visible[key])));
     }
   }
 
   setLayer(id, visible) {
     this.visible[id] = visible;
     if (!this.loaded) return;
-    const layers = { roads: ['roads'], traffic: ['busy-roads', 'closed-roads'], water: ['flood-fill', 'flood-line'],
-      vehicles: ['vehicle-points'], gauges: ['road-gauges'] }[id];
+    if (Object.hasOwn(observations, id)) {
+      this.map.setLayoutProperty(observationLayer(id), 'visibility', show(visible));
+      return;
+    }
+    if (['traffic', 'speeds', 'water', 'vehicles'].includes(id)) this.paintScenarioLayers();
+    const layers = { roads: ['roads'], gauges: ['road-gauges'], cameras: ['street-cameras'],
+      incidents: ['street-incidents'], speeds: ['observed-speeds'], inventory: ['street-inventory'] }[id];
     if (layers) for (const layer of layers) this.map.setLayoutProperty(layer, 'visibility', show(visible));
     this.syncMarkers();
     if (this.pending) this.update(this.pending);
   }
 
+  showStreetItems(layer, items) {
+    if (!this.loaded) return;
+    this.map.getSource(layer).setData(featureCollection(items.map(item =>
+      pointFeature(item, { id: item.id, snapshot: Boolean(item.snapshot), crash: item.category === 'accident' }))));
+  }
+
+  showRoute(path, fit = false) {
+    if (!this.loaded) return;
+    const lines = path.map(id => this.extract.roads[id].shape);
+    this.map.getSource('live-route').setData(featureCollection(lines.map(shape => lineFeature(shape))));
+    if (!fit || !lines.length) return;
+    const bounds = new window.maplibregl.LngLatBounds();
+    for (const shape of lines) for (const [lat, lon] of shape) bounds.extend([lon, lat]);
+    const narrow = this.map.getContainer().clientWidth <= 690;
+    this.map.fitBounds(bounds, { maxZoom: 14, duration: 500,
+      padding: narrow ? { top: 50, right: 22, left: 22, bottom: Math.round(this.map.getContainer().clientHeight * 0.45) } :
+        { top: 55, right: 410, left: 265, bottom: 75 } });
+  }
+
+  showObservations(key, items) {
+    if (!this.loaded) return;
+    const now = Date.now();
+    this.map.getSource(observationLayer(key)).setData(featureCollection(items.map(item => {
+      const fresh = observationStatus(key, item, now) === 'Current';
+      const alert = fresh && (item.level === 'warn' || item.level === 'crit' || (key === 'river' && item.bank != null && item.value >= item.bank));
+      return pointFeature(item, { id: item.id, fresh, alert, heading: item.heading ?? 0 });
+    })));
+    this.map.setLayoutProperty(observationLayer(key), 'visibility', show(this.visible[key]));
+  }
+
+  refreshSpeeds() {
+    if (!this.loaded || !this.visible.speeds) return;
+    this.map.getSource('traffic-tiles').setTiles([
+      location.origin + '/api/traffic-tiles/{z}/{x}/{y}.png?v=' + Math.floor(Date.now() / 60_000),
+    ]);
+  }
+
   showGauges(gauges) {
     if (!this.loaded) return;
-    this.gauges = gauges;
     this.map.getSource('gauges').setData(featureCollection(gauges.map(gauge => pointFeature(
       gauge, { id: gauge.id, level: gauge.status === 'observed' ? gauge.depth >= 5 ? 'water' : 'low' : 'stale' },
     ))));
     this.map.setLayoutProperty('road-gauges', 'visibility', show(this.visible.gauges));
   }
 
-  showPopnix(kind, readings = []) {
-    if (!this.loaded) return;
-    this.popnixData ??= {};
-    this.popnixData[kind] = readings;
-    const prefix = kind + '-';
-    const current = new Set();
-    const bounds = this.map.getBounds();
-    for (const row of readings) {
-      if (!Number.isFinite(row.lat) || !Number.isFinite(row.lon)) continue;
-      if (!bounds.contains([row.lon, row.lat])) continue;
-      const id = prefix + row.id;
-      current.add(id);
-      const value = kind === 'canals' || kind === 'river' ? (row.level == null ? '—' : row.level.toFixed(2) + 'm')
-        : kind === 'rain' ? (row.r1h == null ? '—' : row.r1h + 'mm') : 'R' + row.depth;
-      const suffix = row.status === 'stale' ? ' · stale' : kind === 'reports' ? ' · unverified report' : ' · fresh';
-      const label = row.name + ' · ' + value + suffix;
-      if (!this.markers.has(id)) this.addMarker(id, row, 'site-marker popnix-marker ' + kind, label, () => this.callbacks.observation(kind, row.id));
-      const item = this.markers.get(id);
-      item.at = row; item.marker.setLngLat([row.lon, row.lat]); item.button.textContent = value;
-      item.button.classList.toggle('observation-stale', row.status === 'stale');
-      item.button.classList.toggle('observation-unverified', kind === 'reports');
-      const measured = Number.isFinite(row.measuredAt) ? new Date(row.measuredAt).toISOString() : 'time unavailable';
-      item.button.title = label + ' · ' + measured;
-      item.button.setAttribute('aria-label', label + ' · measured ' + measured);
-    }
-    for (const [id, item] of this.markers) if (id.startsWith(prefix) && !current.has(id)) { item.marker.remove(); this.markers.delete(id); }
-    this.syncMarkers();
-  }
-
   update(state) {
     this.pending = state;
     if (!this.loaded) return;
+    if (state.selectedRoad?.id !== this.previousSelected) {
+      this.previousSelected = state.selectedRoad?.id;
+      this.map.getSource('selection').setData(state.selectedRoad
+        ? featureCollection([lineFeature(this.extract.roads[state.selectedRoad.id].shape, { id: state.selectedRoad.id })]) : EMPTY);
+    }
+    if (!this.simulation) return;
     this.roadStates = new Map(state.roadStates.map(road => [road.id, road]));
     const flow = state.roadStates.flatMap(road => {
       const original = this.extract.roads[road.id];
       const level = road.closed ? 'closed' : road.obstruction || road.queue >= 6 || road.load >= 0.84 ? 'severe'
         : this.visible.risk && road.risk >= 35 ? 'severe'
-        : road.queue >= 3 || road.load >= 0.53 ? 'busy' : road.wet > 0.35 ? 'wet' : null;
+        : road.queue >= 3 || road.load >= 0.53 ? 'busy' : road.wet > 0.35 ? 'wet'
+        : road.load > 0 && original.rank <= 2 ? 'moving' : null;
       return level ? [lineFeature(original.shape, { id: road.id, level })] : [];
     });
     this.map.getSource('flow').setData(featureCollection(flow));
@@ -322,11 +437,6 @@ export class CityMap {
       ));
     }
     if (state.metrics.time !== this.vehicleTime || state.positions.length !== this.vehicleTarget.size) this.animateVehicles(state);
-    if (state.selectedRoad?.id !== this.previousSelected) {
-      this.previousSelected = state.selectedRoad?.id;
-      this.map.getSource('selection').setData(state.selectedRoad
-        ? featureCollection([lineFeature(this.extract.roads[state.selectedRoad.id].shape, { id: state.selectedRoad.id })]) : EMPTY);
-    }
     for (const report of state.reports) {
       const marker = this.markers.get('area-' + report.id)?.button;
       if (!marker) continue;
@@ -393,7 +503,7 @@ export class CityMap {
   pitch() { this.map.easeTo({ pitch: this.map.getPitch() > 15 ? 0 : 52, bearing: this.map.getPitch() > 15 ? 0 : -16, duration: 750 }); }
   focus(loc, zoom = 13.3) { this.map.flyTo({ center: [loc.lon, loc.lat], zoom, duration: 930, essential: false }); }
   follow(point) { this.map.easeTo({ center: point, duration: 390, animate: true }); }
-  detail() { return this.map.getZoom() > 13; }
+  detail() { return this.map.getZoom() > 12.3; }
   fitMetro(duration = 800) {
     const { clientWidth, clientHeight } = this.map.getContainer();
     const narrow = clientWidth <= 690;

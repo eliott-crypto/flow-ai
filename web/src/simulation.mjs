@@ -112,7 +112,7 @@ export function createNetwork(extract) {
     routeCache: new Map() };
 }
 
-function route(network, city, from, to, kind = 'car', priority = false, variation = 0, background = false) {
+function route(network, city, from, to, kind = 'car', priority = false, variation = 0, background = false, penalties) {
   if (!network.nodes[from] || !network.nodes[to]) return null;
   if (from === to) return [];
   const destination = network.nodes[to];
@@ -139,7 +139,7 @@ function route(network, city, from, to, kind = 'car', priority = false, variatio
       const weight = background
         ? road.length / road.freeSpeed + (network.nodes[road.b].signal ? 18 : 0) + (variation ? (id * 23 % 9) * 0.5 : 0)
         : roadTravelCost(network, city, road, kind, priority, variation);
-      const candidate = cost + weight;
+      const candidate = cost + weight + (penalties?.[id] ?? 0);
       if (candidate >= costs[road.b]) continue;
       costs[road.b] = candidate;
       parents[road.b] = id;
@@ -147,6 +147,53 @@ function route(network, city, from, to, kind = 'car', priority = false, variatio
     }
   }
   return null;
+}
+
+const routeReportTypes = new Set(['accident', 'roadclosed', 'diversion', 'construction', 'trafficjam', 'flood']);
+
+function nearRoad(point, road, radius) {
+  if (distance(point, road.midpoint) > radius + road.length) return false;
+  for (let index = 1; index < road.shape.length; index++) {
+    const [aLat, aLon] = road.shape[index - 1];
+    const [bLat, bLon] = road.shape[index];
+    const x = (aLon - point.lon) * 108000;
+    const y = (aLat - point.lat) * 111195;
+    const dx = (bLon - aLon) * 108000;
+    const dy = (bLat - aLat) * 111195;
+    const lengthSquared = dx * dx + dy * dy;
+    const fraction = lengthSquared ? clamp(-(x * dx + y * dy) / lengthSquared, 0, 1) : 0;
+    if (Math.hypot(x + dx * fraction, y + dy * fraction) <= radius) return true;
+  }
+  return false;
+}
+
+export function planObservedRoutes(network, from, to, reports, now = Date.now()) {
+  const baseline = route(network, null, from, to);
+  if (!baseline?.length) return [];
+  const current = reports.filter(report => report.start <= now && report.end > now && routeReportTypes.has(report.category));
+  const radius = 120;
+  const roadReports = new Map();
+  const penalties = new Float64Array(network.roads.length);
+  for (const road of network.roads) {
+    const matched = current.filter(report => nearRoad(report, road, radius));
+    if (!matched.length) continue;
+    roadReports.set(road.id, matched);
+    penalties[road.id] = matched.some(report => report.category === 'roadclosed') ? 300 : 90;
+  }
+  const describe = (id, path) => {
+    const matches = new Map(path.flatMap(link => roadReports.get(link) ?? []).map(item => [item.id, item]));
+    return { id, path, reports: [...matches.values()],
+      meters: path.reduce((sum, link) => sum + network.roads[link].length, 0),
+      seconds: path.reduce((sum, link) => sum + roadTravelCost(network, null, network.roads[link], 'car', false), 0) };
+  };
+  const direct = describe('direct', baseline);
+  if (!direct.reports.length) return [direct];
+  const alternate = route(network, null, from, to, 'car', false, 0, false, penalties);
+  if (!alternate?.length) return [direct];
+  const detour = describe('detour', alternate);
+  const closures = option => option.reports.filter(item => item.category === 'roadclosed').length;
+  return closures(detour) < closures(direct) || (closures(detour) === closures(direct) && detour.reports.length < direct.reports.length)
+    ? [direct, detour] : [direct];
 }
 
 function roadTravelCost(network, city, road, kind, priority, variation = 0) {
