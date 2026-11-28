@@ -1,6 +1,9 @@
 import { interpretToolQuestion } from './analyst-tools.mjs';
+import { showAppleMap } from './apple-map.mjs';
+import { mountLongdo } from './longdo-map.mjs';
+import { observations, observationStatus } from './observations.mjs';
 import { analyze } from './analysis.mjs';
-import { cameras, facility, findCamera, sites, zones } from './geography.mjs';
+import { cameras, distance, facility, findCamera, sites, zones } from './geography.mjs';
 import { CityMap } from './map.mjs';
 import { configureSearch, drawCheckbox } from './easy-ui.mjs';
 
@@ -12,22 +15,37 @@ const duration = value => value == null ? '—' : String(Math.floor(value / 60))
 const escape = text => String(text ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const inputNumber = value => value === '' ? null : Number(value);
 const modules = [
-  ['overview', 'Overview'], ['traffic', 'Traffic'], ['flood', 'Flood'], ['safety', 'Safety'],
+  ['overview', 'Overview'], ['traffic', 'Traffic'], ['routes', 'Routes'], ['flood', 'Flood'], ['safety', 'Safety'],
   ['rescue', 'Emergency'], ['schools', 'Schools'], ['cameras', 'Cameras'], ['lab', 'Lab'],
 ];
+const liveTabs = new Set(['live', 'traffic', 'routes', 'cameras']);
+const modelLayers = new Set(['traffic', 'water', 'risk', 'issues', 'vehicles']);
 const mapLayers = [
-  ['roads', 'Road network', '#9ab5b8', true], ['traffic', 'Congestion & closures', '#ffad71', true],
+  ['incidents', 'Reported road incidents', '#8541b8', true], ['speeds', 'Live road speeds · TomTom', '#2eab30', false],
+  ['roads', 'Road network', '#9ab5b8', true], ['traffic', 'Simulated congestion', '#ffad71', true],
   ['water', 'Simulated flood', '#7babff', true], ['risk', 'Motorcycle exposure', '#ff845c', false],
   ['issues', 'District issues', '#ffc478', true], ['cameras', 'Public camera pins', '#62dfd9', true],
   ['sites', 'Hospitals & schools', '#c0a8f4', true], ['vehicles', 'Street-level vehicles', '#7d91ad', true],
   ['weather', 'Weather stations', '#3a86e1', false], ['gauges', 'Road water gauges', '#005ac9', false],
+  ['inventory', 'Installed CCTV locations', '#637488', false],
+  ...Object.entries(observations).map(([key, info]) => [key, info.name, info.color, key === 'aircraft']),
 ];
 const demoTimes = [0, 124, 248, 372, 496, 552, 1012];
 const worker = new Worker('/src/worker.mjs', { type: 'module' });
 let map;
 let earth;
 let state;
-let tab = 'overview';
+let liveReadings = {};
+let observationRequest;
+let tab = 'live';
+let scenarioMode = false;
+let routeFrom = zones[0].anchor;
+let routeTo = zones[1].anchor;
+let routeResult = null;
+let routeOption = 'direct';
+let routeRequest = 0;
+let routePending = false;
+let lastDesk = '';
 let selectedArea = null;
 let selectedRoad = null;
 let scope = null;
@@ -43,6 +61,16 @@ let viewportBounds = null;
 let drawFlood = false;
 let weather = null;
 let roadWater = null;
+let streetCameras = { items: [], status: 'loading' };
+let cameraInventory = { items: [], status: 'loading' };
+let streetIncidents = { items: [], status: 'loading' };
+let speedStatus = 'off';
+let trafficAvailable = false;
+let snapshotTimer;
+let cameraQuery = '';
+let appleToken;
+let appleMap;
+let appleView = { center: { lat: 13.7563, lng: 100.5018 }, zoom: 11 };
 let roadReading = null;
 let roadReadingId = null;
 let scoreHistory = [];
@@ -62,7 +90,250 @@ function send(type, options = {}) {
 
 function context(viewport = viewportBounds) {
   viewportBounds = viewport;
-  send('context', { context: { bounds: scope, selectedRoad, details: Boolean(viewport) && $('layer-vehicles').checked, viewport } });
+  send('context', { context: { bounds: scope, selectedRoad, details: scenarioMode && Boolean(viewport) && $('layer-vehicles').checked, viewport } });
+}
+
+function mapContext(viewport, center, zoom) {
+  context(viewport);
+  appleView = { center, zoom };
+  const query = new URLSearchParams({ ll: center.lat.toFixed(5) + ',' + center.lng.toFixed(5), z: Math.round(zoom) });
+  $('apple-maps').href = 'https://maps.apple.com/?' + query;
+}
+
+async function configureAppleMap() {
+  try {
+    const result = await fetch('/api/apple-maps', { signal: AbortSignal.timeout(4500) });
+    if (result.ok) ({ token: appleToken } = await result.json());
+    $('apple-view').hidden = !appleToken;
+  } catch { /* the Apple Maps web link remains available */ }
+}
+
+function speedPresentation(status) {
+  if (speedStatus === status && status !== 'off') return;
+  speedStatus = status;
+  $('speed-legend').hidden = status !== 'loaded';
+  $('traffic-credit').hidden = status !== 'loaded';
+  $('traffic-layer-status').textContent = {
+    off: streetIncidents.flowEnabled ? 'Live road speeds available' : 'Live road speeds need a TomTom key',
+    loading: 'Loading TomTom traffic…', loaded: 'Live speeds · TomTom', unavailable: 'TomTom traffic could not load',
+  }[status];
+}
+
+async function refreshStreetFeed(type) {
+  let data;
+  try {
+    const res = await fetch('/api/street-' + type, { signal: AbortSignal.timeout(8500) });
+    if (!res.ok) throw new Error('Street feed unavailable');
+    data = await res.json();
+  } catch {
+    data = { status: 'unavailable', items: [] };
+  }
+  if (type === 'inventory') {
+    cameraInventory = data;
+  } else if (type === 'congestion') {
+    const reading = data.items[0];
+    $('observed-index').textContent = reading ? reading.index.toFixed(1) + ' / 10' : 'Unavailable';
+    const stale = reading && Date.now() - reading.measuredAt > 20 * 60_000;
+    $('observed-index-time').textContent = reading ? (stale ? 'Stale reading · ' : '') +
+      bangkokClock.format(reading.measuredAt) + ' ICT' : 'Awaiting a Longdo reading';
+    return;
+  } else if (type === 'cameras') {
+    streetCameras = data;
+  } else {
+    streetIncidents = data;
+    if (typeof data.flowEnabled === 'boolean') {
+      const enable = data.flowEnabled && !trafficAvailable && !scenarioMode;
+      trafficAvailable = data.flowEnabled;
+      $('layer-speeds').disabled = !trafficAvailable;
+      if (enable) {
+        $('layer-speeds').checked = true;
+        speedPresentation('loading');
+        map?.setLayer('speeds', true);
+      }
+    }
+    if (speedStatus === 'off') speedPresentation('off');
+  }
+  map?.showStreetItems('street-' + type, data.items);
+  renderDesk();
+}
+
+function refreshObservations() {
+  if (observationRequest) return observationRequest;
+  observationRequest = (async () => {
+    try {
+      const result = await fetch('/api/observations', { signal: AbortSignal.timeout(8500) });
+      if (!result.ok) throw new Error('Observation request failed');
+      liveReadings = await result.json();
+    } catch {
+      liveReadings = Object.fromEntries(Object.keys(observations).map(key => {
+        const old = liveReadings[key];
+        return [key, { items: old?.items ?? [], asOf: old?.asOf, status: old?.asOf ? 'stale' : 'unavailable' }];
+      }));
+    }
+    paintObservations();
+    updateObservationStrip();
+    updateFeedHealth();
+    if (tab === 'live' || tab === 'overview') renderDesk();
+  })().finally(() => { observationRequest = undefined; });
+  return observationRequest;
+}
+
+function paintObservations() {
+  for (const key of Object.keys(observations)) map?.showObservations(key, liveReadings[key]?.items ?? []);
+}
+
+function updateObservationStrip() {
+  const items = [
+    ['air', 'Air stations'], ['rain', 'Rain gauges'], ['canals', 'Canal gauges'],
+  ];
+  $('observation-strip').innerHTML = items.map(([key, label]) => {
+    const feed = liveReadings[key];
+    const count = feed?.items.filter(item => observationStatus(key, item) === 'Current').length;
+    return '<button class="observation-shortcut" data-feed="' + key + '"><b>' +
+      (feed?.status === 'observed' && count ? num(count) : '—') + '</b><small>' + label + '</small></button>';
+  }).join('');
+}
+
+function updateFeedHealth() {
+  const now = Date.now();
+  const entries = Object.entries(liveReadings);
+  const current = entries.filter(([key, feed]) => feed.status === 'observed' &&
+    feed.items.some(item => observationStatus(key, item, now) === 'Current')).length;
+  const last = Math.max(0, ...entries.map(([, feed]) => feed.asOf ?? 0));
+  $('feed-health').textContent = entries.length ? current + '/' + entries.length + ' sensor feeds current' : 'Checking live feeds';
+  $('feed-health').classList.toggle('confirmed', current > 0);
+  $('live-check-time').textContent = last ? 'Latest provider check ' + bangkokClock.format(last) + ' ICT' :
+    entries.length ? 'Provider readings unavailable' : 'Waiting for provider readings';
+}
+
+function readingValue(key, item) {
+  if (item.value == null) return item.aqi != null ? 'AQI ' + num(item.aqi) : '—';
+  return num(item.value) + ' ' + observations[key].unit;
+}
+
+function observationLabel(data, fresh) {
+  if (!data) return 'Checking source';
+  if (data.status === 'unavailable') return 'Source unavailable';
+  if (data.status === 'stale') return 'Source refresh delayed';
+  if (fresh.length) return 'Current';
+  return data.items.length ? 'Readings stale or unavailable' : 'No reports in coverage area';
+}
+
+function liveDataPanel() {
+  const now = Date.now();
+  return '<section class="observation-head"><h3>Live Bangkok observations</h3>' +
+    '<p class="quiet">Times are Bangkok local time. Select a feed to map its readings.</p><div class="button-row">' +
+    button('Plan a route', 'route-tab', undefined, true) + button('Live traffic', 'live-traffic') + button('Street cameras', 'street-cameras') +
+    button('Road water', 'water-observations') + '</div></section>' +
+    Object.entries(observations).map(([key, info]) => {
+      const data = liveReadings[key];
+      const items = data?.items ?? [];
+      const fresh = items.filter(item => observationStatus(key, item, now) === 'Current');
+      const latest = Math.max(0, ...fresh.map(item => item.measuredAt));
+      const hasMapLayer = $('layer-' + key).checked;
+      const countLabel = key === 'aircraft' ? (fresh.length === 1 ? 'position received' : 'positions received')
+        : (fresh.length === 1 ? 'station reporting' : 'stations reporting');
+      return '<section class="mini-card observation-card"><div class="card-head"><h3>' + info.name + '</h3><span class="pill">' +
+        observationLabel(data, fresh) + '</span></div><p class="note">' + (fresh.length
+          ? num(fresh.length) + ' ' + countLabel + ' · newest ' + bangkokClock.format(latest) + ' ICT'
+          : data?.asOf ? 'Last checked ' + bangkokClock.format(data.asOf) + ' ICT' : 'Awaiting a feed response') +
+        '</p><div class="button-row">' + button(hasMapLayer ? 'Hide ' + info.name.toLowerCase() + ' on map' :
+          'Map ' + info.name.toLowerCase(), 'observation-toggle', key, !hasMapLayer) + button('View readings', 'observation-list', key) +
+        '</div><p class="quiet observation-credit"><a href="' + info.url + '" target="_blank" rel="noopener">' + info.source + '</a></p></section>';
+    }).join('');
+}
+
+function toggleObservation(key, visible = !$('layer-' + key).checked) {
+  $('layer-' + key).checked = visible;
+  map?.setLayer(key, visible);
+  renderDesk(true);
+}
+
+function showObservationList(key) {
+  const info = observations[key];
+  const items = [...(liveReadings[key]?.items ?? [])].sort((a, b) => (b.measuredAt ?? 0) - (a.measuredAt ?? 0));
+  const now = Date.now();
+  const rows = items.map(item => '<tr><td><button class="link-button" data-modal="locate-observation" data-feed="' + key +
+    '" data-id="' + escape(item.id) + '">' + escape(item.name || item.id) + '</button></td><td>' + readingValue(key, item) +
+    '</td><td>' + (item.measuredAt ? bangkokWall.format(item.measuredAt) + ' ICT · ' : '') +
+    observationStatus(key, item, now) + '</td></tr>').join('');
+  modal(info.name, 'LIVE OBSERVATIONS', '<p class="quiet"><a href="' + info.url + '" target="_blank" rel="noopener">' + info.source +
+    '</a></p>' + (rows ? '<table class="results-table"><thead><tr><th>Location</th><th>Reading</th><th>Measured</th></tr></thead><tbody>' +
+    rows + '</tbody></table>' : '<p class="note">No observations are available for this feed.</p>'));
+}
+
+function showObservation(key, id) {
+  const info = observations[key];
+  const item = liveReadings[key]?.items.find(row => row.id === id);
+  if (!item) return;
+  const extras = [
+    item.aqi != null ? ['Thai AQI', num(item.aqi)] : null,
+    item.day != null ? ['Last 24 hours', num(item.day) + ' mm'] : null,
+    item.delta != null ? ['Change from previous hour', num(item.delta) + ' m'] : null,
+    item.bank != null ? ['Bank elevation', num(item.bank) + ' m above mean sea level'] : null,
+    item.speed != null ? ['Ground speed', num(item.speed) + ' kt'] : null,
+    item.heading != null ? ['Track', num(item.heading) + '°'] : null,
+    item.type ? ['Aircraft type', item.type] : null,
+  ].filter(Boolean);
+  modal(item.name || item.id, info.name, '<p class="note"><strong>' + readingValue(key, item) + '</strong> · ' +
+    observationStatus(key, item) + (item.measuredAt ? ' · ' + bangkokWall.format(item.measuredAt) + ' ICT' : '') + '</p>' +
+    (extras.length ? metricCells(extras) : '') +
+    '<p class="quiet"><a href="' + info.url + '" target="_blank" rel="noopener">' + info.source + '</a></p>');
+}
+
+function trafficReports() {
+  const active = streetIncidents.items.filter(item => item.end > Date.now());
+  const crashes = streetIncidents.items.filter(item => item.category === 'accident' && item.start >= Date.now() - 86_400_000);
+  const summary = streetIncidents.status === 'loading' ? 'Checking Longdo…' :
+    streetIncidents.status === 'unavailable' ? 'Longdo reports are unavailable.' :
+      num(active.length) + ' active reports · ' +
+      (streetIncidents.status === 'stale' ? 'last retrieved ' : 'checked ') + bangkokClock.format(streetIncidents.asOf) + ' ICT';
+  return '<section class="mini-card"><div class="card-head"><h3>Live traffic reports</h3><span class="pill">iTIC / Longdo</span></div>' +
+    '<p class="note">' + summary + '</p><div class="button-row">' +
+    button('Longdo live traffic map', 'longdo-map', undefined, true) + '</div>' +
+    '<h4 class="map-provider">Recent reported crashes · last 24 hours</h4>' +
+    (crashes.length ? incidentRows(crashes) : '<p class="quiet">No recent crashes in the current provider feed.</p>') +
+    '<h4 class="map-provider">Other active road reports</h4>' + incidentRows(active.filter(item => !crashes.includes(item))) +
+    '<p class="map-provider"><a href="https://traffic.longdo.com/en" target="_blank" rel="noopener">Open Longdo live traffic map ↗</a></p></section>';
+}
+
+async function openLongdoMap() {
+  const fallback = '<a href="https://traffic.longdo.com/en" target="_blank" rel="noopener">Open Longdo live traffic ↗</a>';
+  modal('Longdo live traffic map', 'LONGDO', '<p id="longdo-status" role="status">Checking Longdo configuration…</p>' +
+    '<div id="longdo-map" hidden></div><p class="map-provider">' + fallback + '</p>');
+  const status = $('longdo-status');
+  const container = $('longdo-map');
+  try {
+    const result = await fetch('/api/longdo-map', { signal: AbortSignal.timeout(5000) });
+    if (!result.ok) throw new Error('Longdo configuration unavailable');
+    const { key } = await result.json();
+    if (!status.isConnected) return;
+    if (!key) {
+      status.textContent = 'The in-app Longdo road-speed map requires a Longdo Map browser key. The Longdo congestion index and road reports are already available in FLOW.';
+      return;
+    }
+    container.hidden = false;
+    await mountLongdo(container, key, appleView.center, Math.max(11, Math.round(appleView.zoom)));
+    status.textContent = 'Live traffic, road reports and camera overlays from Longdo.';
+  } catch {
+    container.hidden = true;
+    status.textContent = 'Longdo’s map could not load. Use the publisher link below.';
+  }
+}
+
+function incidentRows(items) {
+  return items.map(item =>
+      '<button class="list-row" data-action="street-incident" data-value="' + escape(item.id) + '"><span class="event-light observed"></span><span class="row-title">' +
+      escape(item.title) + '<small>' + bangkokWall.format(item.start) + ' ICT</small></span><span class="chevron">›</span></button>').join('');
+}
+
+function showStreetIncident(id) {
+  const item = streetIncidents.items.find(entry => entry.id === id);
+  if (!item) return;
+  map?.focus(item, 14);
+  modal(item.title, 'REPORTED · ITIC / LONGDO', '<p class="note">' + escape(item.description || item.title) + '</p>' +
+    '<p class="quiet">Reported from ' + bangkokWall.format(item.start) + ' ICT to ' + bangkokWall.format(item.end) +
+    ' ICT.</p><p><a href="https://traffic.longdo.com/en" target="_blank" rel="noopener">Open Longdo traffic ↗</a></p>');
 }
 
 function toast(text) {
@@ -150,7 +421,14 @@ function showRoadWater(id) {
 }
 
 function setTab(next) {
+  if (!scenarioMode && !liveTabs.has(next)) next = 'live';
   tab = next;
+  paintRoute();
+  $('intelligence-desk').dataset.workspace = tab;
+  $('camera-deck').hidden = tab !== 'cameras';
+  if (tab !== 'cameras') stopWebcam();
+  $('open-solutions').setAttribute('aria-pressed', String(tab === 'solutions'));
+  $('open-live').setAttribute('aria-pressed', String(!scenarioMode));
   if (tab === 'safety' || tab === 'cameras' || tab === 'flood') {
     const id = { safety: 'risk', cameras: 'cameras', flood: 'water' }[tab];
     $('layer-' + id).checked = true;
@@ -161,6 +439,115 @@ function setTab(next) {
     button.setAttribute('aria-pressed', String(button.dataset.tab === tab));
   }
   renderDesk(true);
+}
+
+function paintRoute(fit = false) {
+  const path = tab === 'routes' ? routeResult?.options.find(option => option.id === routeOption)?.path : null;
+  map?.showRoute(path ?? [], fit);
+}
+
+function routeLocation(label, id, selected) {
+  const options = zones.map(zone => ({ id: zone.anchor, name: zone.name }));
+  if (!options.some(place => place.id === selected)) options.push({ id: selected, name: earth.nodes[selected]?.name || 'Selected road' });
+  return '<label class="field" for="' + id + '">' + label + '<select id="' + id + '">' +
+    options.map(place => '<option value="' + place.id + '"' + (place.id === selected ? ' selected' : '') + '>' +
+      escape(place.name) + '</option>').join('') + '</select></label>';
+}
+
+function routePanel() {
+  const pair = routeResult;
+  const options = pair?.options ?? [];
+  const selected = options.find(option => option.id === routeOption);
+  const coordinates = [routeFrom, routeTo].map(id => earth.nodes[id]).map(node => node.lat + ',' + node.lon);
+  const directions = 'https://maps.apple.com/directions?' + new URLSearchParams({
+    source: coordinates[0], destination: coordinates[1], mode: 'driving',
+  });
+  let result = '';
+  if (pair && !options.length) result = '<p class="note">No route found on the bundled road network.</p>';
+  if (options.length) {
+    result = '<div class="route-options">' + options.map(option => '<button type="button" class="route-option" data-action="route-option" data-value="' + option.id +
+      '" aria-pressed="' + (option.id === routeOption) + '"><b>' + (option.id === 'detour' ? 'Fewer nearby reports' : 'Baseline route') +
+      '</b><span>' + (option.meters / 1000).toFixed(1) + ' km · ' + duration(option.seconds) + ' base estimate</span><small>' +
+      option.reports.length + ' nearby ' + (option.reports.length === 1 ? 'report' : 'reports') + '</small></button>').join('') + '</div>' +
+      '<p class="quiet">' + (pair.checkedAt ? 'Reports checked ' + bangkokClock.format(pair.checkedAt) + ' ICT.' :
+        'Current road reports were unavailable during this comparison.') + ' A nearby report may refer to another road or direction.</p>' +
+      (selected?.reports.length ? incidentRows(selected.reports) : '');
+  }
+  return '<section class="mini-card"><h3>Compare driving routes</h3><p class="note">See which iTIC road reports are within 120 m of each route. Base estimates use mapped speeds and signals.</p>' +
+    routeLocation('Route origin', 'route-from', routeFrom) + routeLocation('Route destination', 'route-to', routeTo) +
+    '<div class="button-row">' + (routePending ? '<span class="quiet" role="status">Checking road reports and routes…</span>' :
+      routeFrom === routeTo ? '<p class="quiet">Choose two different locations.</p>' : button(pair ? 'Recheck routes' : 'Compare routes', 'route-compare', undefined, true)) +
+    '</div>' + result + '<p class="map-provider"><a href="' + escape(directions) + '" target="_blank" rel="noopener">Open driving directions in Apple Maps ↗</a></p></section>';
+}
+
+async function compareRoutes() {
+  if (routeFrom === routeTo || routePending) return;
+  routePending = true;
+  const id = ++routeRequest;
+  renderDesk(true);
+  await refreshStreetFeed('incidents');
+  if (routeRequest !== id) return;
+  const checkedAt = streetIncidents.asOf && Date.now() - streetIncidents.asOf < 10 * 60_000 ? streetIncidents.asOf : null;
+  routeResult = { checkedAt, options: [] };
+  send('plan-route', { requestId: id, from: routeFrom, to: routeTo, reports: checkedAt ? streetIncidents.items : [] });
+}
+
+function setRouteEndpoint(which, value) {
+  if (which === 'from') routeFrom = value;
+  else routeTo = value;
+  routeResult = null;
+  routePending = false;
+  routeRequest++;
+  paintRoute();
+  renderDesk(true);
+}
+
+function setScene(simulation) {
+  if (scenarioMode !== simulation) {
+    scenarioMode = simulation;
+    document.body.dataset.scene = simulation ? 'simulation' : 'live';
+    $('open-simulation').setAttribute('aria-pressed', String(simulation));
+    $('open-live').classList.toggle('primary', !simulation);
+    $('open-simulation').classList.toggle('primary', simulation);
+    if (!simulation) {
+      followMission = false;
+      clearScope();
+    }
+    send('view', { active: simulation });
+    map?.setSimulation(simulation);
+    context();
+  }
+  setTab(simulation ? 'overview' : 'live');
+  $('desk-content').scrollTop = 0;
+}
+
+function stopWebcam() {
+  $('webcam-player').replaceChildren();
+  $('webcam-player').hidden = true;
+  $('close-camera-deck').hidden = true;
+  for (const choice of $('webcam-choices').children) choice.setAttribute('aria-pressed', 'false');
+}
+
+function playWebcam(camera) {
+  setTab('cameras');
+  const player = $('webcam-player');
+  player.dataset.view = camera.video ? 'webcam' : 'cctv';
+  const video = document.createElement('iframe');
+  video.title = camera.name;
+  video.src = camera.video ? 'https://www.youtube-nocookie.com/embed/' + camera.video + '?autoplay=1&mute=1' : camera.page;
+  video.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+  video.allowFullscreen = true;
+  video.referrerPolicy = 'strict-origin-when-cross-origin';
+  const publisher = document.createElement('a');
+  publisher.href = camera.page;
+  publisher.target = '_blank';
+  publisher.rel = 'noopener';
+  publisher.textContent = camera.video ? 'Watch on YouTube ↗' : 'Open Highway CCTV ↗';
+  player.replaceChildren(video, publisher);
+  player.hidden = false;
+  $('close-camera-deck').hidden = false;
+  for (const choice of $('webcam-choices').children) choice.setAttribute('aria-pressed', String(choice.dataset.camera === camera.id));
+  if (camera.lon != null) map?.focus(camera, 14.4);
 }
 
 function focusArea(id, fly = true) {
@@ -177,6 +564,7 @@ function focusRoad(id, fly = false) {
   selectedRoad = id;
   roadReading = null;
   roadReadingId = null;
+  if (!scenarioMode && id !== null && tab !== 'traffic') setTab('traffic');
   if (fly && id !== null) {
     const shape = earth?.roads[id]?.shape;
     if (shape) {
@@ -216,6 +604,13 @@ function clearScope() {
 }
 
 function workspaceForSite(id) {
+  if (!scenarioMode) {
+    const site = earth.nodes[id];
+    if (!site) return;
+    map?.focus(site, 14.25);
+    modal(site.name, facility(id), '<p class="note">Mapped location. Operational capacity and availability are unavailable.</p>');
+    return;
+  }
   if (sites.hospitals.includes(id)) {
     hospital = id;
     setTab('rescue');
@@ -239,7 +634,7 @@ function button(label, action, value, primary = false) {
 function reportCard(report) {
   if (!report) return '';
   const components = [['Queue', 38, 'queue'], ['Congestion', 22, 'congestion'], ['Road access', 24, 'access'], ['Safety', 16, 'safety']];
-  const camera = findCamera(report);
+  const camera = findCamera(report, allCameras());
   return '<section class="mini-card" id="district-detail"><div class="card-head"><h3>' + escape(report.name) +
     '</h3><span class="pill">' + report.score + '/100</span></div><p class="quiet">District pressure · ' + num(report.links) +
     ' road links in scope</p>' + metricCells([['Queued vehicles', num(report.queued)], ['Closed links', num(report.closed)],
@@ -254,6 +649,18 @@ function reportCard(report) {
 
 function roadCard(road) {
   if (!road || selectedRoad !== road.id) return '';
+  if (!scenarioMode) {
+    const nearby = streetIncidents.items.map(item => ({ item, meters: distance(road.point, item) }))
+      .filter(({ meters }) => meters <= 1500).sort((a, b) => a.meters - b.meters).slice(0, 3);
+    const camera = findCamera(road.point, cameras);
+    return '<section class="mini-card" id="road-detail"><div class="card-head"><h3>' + escape(road.name) +
+      '</h3><span class="pill">OpenStreetMap</span></div><p class="quiet">' + escape(road.zone) + ' · ' + num(road.length) + ' m</p>' +
+      (roadReadingId === road.id && roadReading ? '<p class="note">' + escape(roadReading) + '</p>' : '') +
+      '<div class="button-row">' + button('Check live traffic', 'live-road', road.id) +
+      (camera && camera.meters <= 4000 ? button('View nearby camera', 'camera', camera.camera.id) : '') +
+      button('Route from here', 'route-from-road', road.from) + button('Route to here', 'route-to-road', road.to) + '</div>' +
+      (nearby.length ? '<p class="note map-provider">Reported within 1.5 km</p>' + incidentRows(nearby.map(row => row.item)) : '') + '</section>';
+  }
   return '<section class="mini-card" id="road-detail"><div class="card-head"><h3>' + escape(road.name) +
     '</h3><span class="pill">' + (road.closed ? 'CLOSED' : 'OPEN') + '</span></div><p class="quiet">' + escape(road.zone) +
     ' · OSM way <a href="https://www.openstreetmap.org/way/' + road.osmWay + '" target="_blank" rel="noopener">' + road.osmWay +
@@ -305,7 +712,7 @@ function controls() {
     button('View road water readings', 'water-observations') + '</div></section>';
   if (tab === 'safety') return '<section class="mini-card"><h3>Motorcycle exposure</h3><p class="quiet">Relative indicator based on density, queues, exposure to water and visibility.</p>' +
     slider('Visibility', 'visibility', 0.2, 1, 0.01) + '<div class="button-row">' + button('Apply conflict calming', 'apply', 'calm', true) + '</div></section>';
-  if (tab === 'traffic') return '<section class="mini-card"><h3>Network operations</h3>' +
+  if (tab === 'traffic') return trafficReports() + '<section class="mini-card"><h3>Simulated network</h3>' +
     metricCells([['Trips / minute', num(state.metrics.throughput)], ['Completions', num(state.metrics.completed)],
       ['Delay hours', sec(state.metrics.delay / 3600)], ['Expired entries', num(state.metrics.expired)], ['Mean travel', duration(state.metrics.meanTravel)]]) +
     '<div class="button-row">' + button('Coordinate signals', 'apply', 'traffic', true) + '</div></section>';
@@ -337,12 +744,57 @@ function controls() {
   return '';
 }
 
+const allCameras = () => [...cameras, ...streetCameras.items, ...cameraInventory.items];
+
 function cameraDirectory() {
+  const published = streetCameras.items.filter(camera => camera.snapshot).length;
+  const matches = allCameras().filter(camera => (camera.name + ' ' + camera.provider).toLowerCase().includes(cameraQuery.toLowerCase()));
   return '<section class="desk-section"><div class="section-label">PUBLIC STREET CAMERAS</div>' +
-    cameras.map(camera => '<button class="list-row" data-action="camera" data-value="' + camera.id +
+    '<p class="note">' + (streetCameras.status === 'loading' ? 'Checking iTIC / Longdo…' :
+      streetCameras.status === 'unavailable' ? 'iTIC / Longdo camera directory unavailable.' :
+        num(published) + ' snapshot links from ' + num(streetCameras.items.length) + ' iTIC / Longdo listings' +
+        (streetCameras.status === 'stale' ? ' · cached' : '')) + '</p>' +
+    '<p class="note">' + num(cameraInventory.items.length) + ' BMA installed-camera locations · inventory only</p>' +
+    '<label class="field">Filter cameras<input type="search" id="camera-query" value="' + escape(cameraQuery) + '" autocomplete="off"></label>' +
+    '<div id="camera-results">' + cameraRows(matches) + '</div>' +
+    '<p class="quiet">Cameras with no published image use grey map pins. Image availability and freshness depend on the publisher.</p></section>';
+}
+
+function cameraRows(matches) {
+  return matches.length ? matches.map(camera => '<button class="list-row" data-action="camera" data-value="' + escape(camera.id) +
       '"><span class="row-title">' + escape(camera.name) + '<small>' + escape(camera.kind + ' · ' + camera.provider) +
-      '</small></span><span class="chevron">›</span></button>').join('') +
-    '</section><p class="quiet">Camera availability and timestamps come from each publisher. Map positions are approximate.</p>';
+      '</small></span><span class="chevron">›</span></button>').join('') : '<p class="quiet">No matching cameras.</p>';
+}
+
+const solutionActions = {
+  coordinate: 'Synchronize adjacent traffic signals',
+  adaptive: 'Adjust signal timing to queue length',
+  clear: 'Clear the modeled obstruction if present',
+  priority: 'Give the simulated ambulance signal priority',
+  distribute: 'Take higher-capacity alternative routes',
+  stagger: 'Stagger school pickup release times',
+  annex: 'Use an alternate school pickup entrance',
+  calm: 'Reduce modeled conflict exposure',
+};
+
+function solutionSteps(result) {
+  const steps = Object.entries(solutionActions).filter(([key]) => result.strategy[key]).map(([, label]) => label);
+  return steps.length ? '<ul class="solution-steps">' + steps.map(step => '<li>' + step + '</li>').join('') + '</ul>' :
+    '<p class="note">Keep current operations. No tested intervention improved on the baseline under the model’s scoring and access checks.</p>';
+}
+
+function solutions() {
+  const { baseline, best, start } = comparison ?? {};
+  return '<section class="mini-card"><div class="card-head"><h3>Recommended solutions</h3><span class="pill">Simulation</span></div>' +
+    '<p class="note">' + (comparison ? 'Last trial used the scenario at +' + duration(start) + '.' :
+      'Test signal timing, emergency routing and school pickup against the current scenario. The recommendation uses five matched runs.') + '</p>' +
+    (best ? '<h4>' + escape(best.name) + '</h4>' + solutionSteps(best) + metricCells([
+      ['Mean delay per trip', sec(baseline.loss) + ' → ' + sec(best.loss) + ' s'],
+      ['Completed trips', num(baseline.completed) + ' → ' + num(best.completed)],
+    ]) : '') +
+    '<div class="button-row">' + (comparison ? button('View full comparison', 'results') : '') +
+    (evaluating ? '<span class="quiet" role="status">Testing five scenarios…</span>' : button('Test solutions', 'trials', undefined, true)) +
+    '</div></section>';
 }
 
 function answerCard() {
@@ -363,8 +815,11 @@ function intelligenceCard() {
     '<p class="note">' + (report ? escape(report.name) + ' leads the current pressure ranking at <b>' + report.score +
       '/100</b>. ' + num(report.queued) + ' vehicles queued and ' + num(report.closed) + ' model links closed.' :
       'No modelled links inside the selected area.') + '</p>' +
-    '<div class="button-row">' + button('Recommend actions', 'trials', undefined, true) +
-    (report ? button('View area', 'area', report.id) : '') + '</div>' +
+    '<div class="button-row">' + button('See solutions', 'solutions', undefined, true) +
+    (report?.road ? button('Zoom to busiest road', 'road', report.road.id) : report ? button('View area', 'area', report.id) : '') +
+    '</div><div class="button-row">' +
+    button('Live traffic', 'live-traffic') + button('Street cameras', 'street-cameras') + '</div>' +
+    (streetIncidents.status === 'observed' ? '<p class="quiet">' + num(streetIncidents.items.length) + ' active reports and recent crashes · iTIC / Longdo</p>' : '') +
     '<button class="link-button water-summary" data-action="water-observations">' + escape(gaugeSummary()) + ' ›</button></section>' +
     '<section class="desk-section"><div class="section-label">MONITOR · ' + active.length + ' ACTIVE</div>' +
     (events.length ? events.slice(0, 4).map(event => '<button class="list-row" data-action="event" data-value="' + escape(event.key) +
@@ -377,8 +832,16 @@ function renderDesk(force = false) {
   if (!state) return;
   if (!force && $('desk-content').contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
   const report = state.reports.find(item => item.id === selectedArea);
-  const body = answerCard() + roadCard(state.selectedRoad) + (tab === 'cameras' ? cameraDirectory() :
-    controls() + reportCard(report) + (tab === 'overview' && !report && selectedRoad === null ? intelligenceCard() : '') + (tab !== 'lab' && tab !== 'schools' && tab !== 'rescue' ? alerts() : ''));
+  let body;
+  if (tab === 'routes') body = routePanel();
+  else if (!scenarioMode) {
+    body = tab === 'traffic' ? roadCard(state.selectedRoad) + trafficReports() : tab === 'cameras' ? cameraDirectory() : liveDataPanel();
+  } else if (tab === 'solutions') body = solutions();
+  else body = answerCard() + roadCard(state.selectedRoad) + (tab === 'cameras' ? cameraDirectory() :
+    controls() + reportCard(report) + (tab === 'overview' && !report && selectedRoad === null ? intelligenceCard() : '') +
+    (['overview', 'traffic', 'flood', 'safety'].includes(tab) ? alerts() : ''));
+  if (body === lastDesk) return;
+  lastDesk = body;
   const desk = $('desk-content');
   const active = desk.contains(document.activeElement) ? document.activeElement.dataset : null;
   const focused = active?.action && { action: active.action, value: active.value };
@@ -398,16 +861,53 @@ function modal(title, kicker, body) {
 }
 
 function showCamera(id) {
-  const camera = cameras.find(candidate => candidate.id === id);
+  const camera = allCameras().find(candidate => candidate.id === id);
   if (!camera) return;
+  if ((camera.video || id === 'doh') && !$('modal').open) return playWebcam(camera);
   showingCamera = camera;
   if (camera.lon) map?.focus(camera, 15.2);
   const video = camera.video ? '<div class="camera-player-shell" id="player-shell"><button class="action primary" data-modal="video">Play public video</button></div>'
-    : id === 'doh' ? '<div class="camera-player-shell" id="player-shell"><button class="action primary" data-modal="agency">Load CCTV viewer</button></div>' : '';
+    : id === 'doh' ? '<div class="camera-player-shell" id="player-shell"><button class="action primary" data-modal="agency">Load CCTV viewer</button></div>'
+    : camera.snapshot ? '<div class="camera-player-shell snapshot-shell" id="snapshot-shell" hidden><img class="camera-snapshot" alt="' + escape(camera.name) +
+      '" hidden></div><p class="quiet" id="snapshot-status" role="status">Requesting a frame…</p><p class="map-provider" id="snapshot-alternatives" hidden>' +
+      '<button class="action compact" data-modal="camera-alternative">Try Vibhavadi Soi 3 street webcam</button></p>'
+    : id.startsWith('itic-') ? '<p class="note">This listing has no published image link. Check the provider directory for availability.</p>'
+    : id.startsWith('bma-') ? '<p class="note">Published camera location. Use the BMA portal to request footage.</p>' : '';
   modal(camera.name, camera.kind, video + '<p class="note">' + escape(camera.provider) +
     ' · ' + escape(camera.area) + '</p><p class="quiet">' + (camera.video ? 'The embedded YouTube player connects to the publisher when you press Play.'
       : 'Camera footage and image freshness are provided by the publisher.') +
     '</p><p><a href="' + escape(camera.page) + '" target="_blank" rel="noopener">Open publisher ↗</a></p>');
+  clearTimeout(snapshotTimer);
+  if (camera.snapshot) refreshSnapshot(camera);
+}
+
+function refreshSnapshot(camera) {
+  const img = $('modal').querySelector('.camera-snapshot');
+  if (!$('modal').open || !img || showingCamera !== camera) return;
+  const status = $('snapshot-status');
+  const next = () => { snapshotTimer = setTimeout(() => refreshSnapshot(camera), 15_000); };
+  const frame = new Image();
+  const timeout = setTimeout(() => finish(false), 10_000);
+  function finish(loaded) {
+    clearTimeout(timeout);
+    frame.onload = frame.onerror = null;
+    if (!status.isConnected || !$('modal').open || showingCamera !== camera) return;
+    if (loaded) {
+      $('snapshot-shell').hidden = false;
+      $('snapshot-alternatives').hidden = true;
+      frame.className = img.className;
+      frame.alt = img.alt;
+      img.replaceWith(frame);
+      status.textContent = 'Image retrieved ' + bangkokClock.format(Date.now()) + ' ICT · camera capture time may appear in the image.';
+    } else {
+      status.textContent = img.hidden ? 'The camera did not return a frame. Retrying…' : 'Latest update failed. The previous image remains visible.';
+      $('snapshot-alternatives').hidden = false;
+    }
+    next();
+  }
+  frame.onload = () => finish(true);
+  frame.onerror = () => finish(false);
+  frame.src = camera.snapshot + '&_=' + Date.now();
 }
 
 function showSources() {
@@ -429,6 +929,7 @@ function showResults(data = comparison) {
   ];
   modal('Intervention comparison', 'MATCHED SIMULATION TRIALS', '<p class="note"><b>' + escape(data.best.name) +
     '</b> · ' + (data.horizon / 60) + ' simulated minutes per run · same seeded demand, cohort and starting state.</p>' +
+    solutionSteps(data.best) +
     '<table class="results-table"><thead><tr><th>MEASURE</th><th>BASELINE</th><th>SELECTED</th></tr></thead><tbody>' +
     values.map(([label, field, formatting, lower]) => {
       const before = data.baseline[field], after = data.best[field];
@@ -438,7 +939,7 @@ function showResults(data = comparison) {
     data.outcomes.map(candidate => '<p class="quiet">' + escape(candidate.name) + ' · score ' + sec(candidate.score) +
       ' · ' + num(candidate.completed) + '/' + num(candidate.cohort) + ' completed' +
       (candidate.eligible ? '' : ' · filtered by access or emergency guardrail') + '</p>').join('') + '</div>' +
-    '<div class="button-row"><button class="action primary" data-modal="apply">Apply selected plan</button>' +
+    '<div class="button-row">' + (data.best.name !== data.baseline.name ? '<button class="action primary" data-modal="apply">Apply in simulation</button>' : '') +
     '<button class="action" data-modal="export">Export comparison</button></div>');
 }
 
@@ -484,6 +985,7 @@ function updateState(data) {
   const first = !state;
   state = data;
   $('active-count').textContent = num(state.metrics.active);
+  $('model-demand').textContent = 'Scenario demand ' + sec(state.demandFactor) + '× based on Bangkok time and weekday.';
   $('queue-count').textContent = num(state.metrics.queue);
   $('delay-count').textContent = sec(state.metrics.meanDelay);
   $('open-count').textContent = num(state.metrics.open);
@@ -509,6 +1011,17 @@ function updateState(data) {
 }
 
 $('layer-list').innerHTML = mapLayers.map(([id, label, color, active]) => drawCheckbox({ id, label, color, active })).join('');
+for (const id of modelLayers) $('layer-' + id).closest('label').classList.add('scene-simulation');
+$('webcam-choices').innerHTML = cameras.filter(camera => camera.video).map(camera =>
+  '<button class="action compact" data-camera="' + camera.id + '" aria-pressed="false">▶ ' + escape(camera.name.split(' · ').at(-1) === 'Soi 3' ? 'Vibhavadi Soi 3' : camera.name.split(' · ').at(-1)) + '</button>').join('') +
+  '<button class="action compact" data-camera="doh" aria-pressed="false">Highway CCTV</button>';
+$('webcam-choices').onclick = event => {
+  const id = event.target.closest('[data-camera]')?.dataset.camera;
+  const camera = cameras.find(item => item.id === id);
+  if (camera) playWebcam(camera);
+};
+$('close-camera-deck').onclick = stopWebcam;
+$('layer-speeds').disabled = true;
 configureSearch($('search'), $('global-query'), $('clear-search'));
 $('weather').onclick = showWeather;
 $('wall-clock').textContent = bangkokWall.format(Date.now()) + ' ICT';
@@ -517,9 +1030,41 @@ refreshWeather();
 setInterval(refreshWeather, 60_000);
 refreshRoadWater();
 setInterval(refreshRoadWater, 120_000);
+refreshStreetFeed('cameras');
+refreshStreetFeed('incidents');
+refreshStreetFeed('congestion');
+refreshStreetFeed('inventory');
+refreshObservations();
+configureAppleMap();
+setInterval(() => refreshStreetFeed('cameras'), 300_000);
+setInterval(() => refreshStreetFeed('incidents'), 120_000);
+setInterval(() => refreshStreetFeed('congestion'), 120_000);
+setInterval(refreshObservations, 60_000);
+setInterval(() => map?.refreshSpeeds(), 60_000);
 $('tabs').innerHTML = modules.map(([id, label]) => '<button data-tab="' + id + '" aria-pressed="' + (id === tab) +
-  '" class="' + (id === tab ? 'active' : '') + '">' + label + '</button>').join('');
+  '" class="' + (liveTabs.has(id) ? '' : 'scene-simulation') + '">' + label + '</button>').join('');
 $('tabs').addEventListener('click', event => { const id = event.target.closest('[data-tab]')?.dataset.tab; if (id) setTab(id); });
+$('open-live').onclick = () => setScene(false);
+$('open-simulation').onclick = () => setScene(true);
+$('check-feeds').onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    await Promise.all([refreshObservations(), refreshWeather(), refreshRoadWater(),
+      refreshStreetFeed('incidents'), refreshStreetFeed('congestion'), refreshStreetFeed('cameras')]);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Check feeds';
+  }
+};
+$('observation-strip').onclick = event => {
+  const feed = event.target.closest('[data-feed]')?.dataset.feed;
+  if (feed) {
+    $('open-live').click();
+    toggleObservation(feed, true);
+  }
+};
 $('toggle-layers').onclick = event => {
   const control = event.currentTarget;
   const expanded = control.closest('.left').classList.toggle('expanded');
@@ -529,7 +1074,13 @@ $('layer-list').addEventListener('change', event => {
   const id = event.target.dataset.layer;
   if (!id) return;
   map?.setLayer(id, event.target.checked);
+  if (id === 'traffic') $('model-legend').hidden = !event.target.checked;
+  if (id === 'speeds') {
+    speedPresentation(event.target.checked ? 'loading' : 'off');
+    if (event.target.checked) map?.refreshSpeeds();
+  }
   if (id === 'vehicles') context();
+  if (Object.hasOwn(observations, id) && tab === 'live') renderDesk(true);
 });
 $('map-mode').addEventListener('click', event => {
   const choice = event.target.closest('[data-mode]');
@@ -547,6 +1098,22 @@ $('desk-content').addEventListener('click', event => {
   const val = action.dataset.value;
   switch (action.dataset.action) {
     case 'area': focusArea(Number(val)); break;
+    case 'solutions': $('open-solutions').click(); break;
+    case 'live-traffic': setTab('traffic'); $('desk-content').scrollTop = 0; break;
+    case 'route-tab': setTab('routes'); $('desk-content').scrollTop = 0; break;
+    case 'route-from-road':
+    case 'route-to-road':
+      setRouteEndpoint(action.dataset.action === 'route-from-road' ? 'from' : 'to', Number(val));
+      setTab('routes');
+      $('desk-content').scrollTop = 0;
+      break;
+    case 'route-compare': compareRoutes(); break;
+    case 'route-option': routeOption = val; paintRoute(true); renderDesk(true); break;
+    case 'street-cameras': setTab('cameras'); $('desk-content').scrollTop = 0; break;
+    case 'street-incident': showStreetIncident(val); break;
+    case 'observation-toggle': toggleObservation(val); break;
+    case 'observation-list': showObservationList(val); break;
+    case 'longdo-map': openLongdoMap(); break;
     case 'draw-flood': drawFlood = true; map?.beginScope(); break;
     case 'water-observations': showRoadWater(); break;
     case 'clear-flood': send('flood-area', { bounds: null }); break;
@@ -585,6 +1152,11 @@ $('desk-content').addEventListener('click', event => {
   }
 });
 $('desk-content').addEventListener('input', event => {
+  if (event.target.id === 'camera-query') {
+    cameraQuery = event.target.value;
+    $('camera-results').innerHTML = cameraRows(allCameras().filter(camera =>
+      (camera.name + ' ' + camera.provider).toLowerCase().includes(cameraQuery.toLowerCase())));
+  }
   if (event.target.dataset.param || event.target.dataset.roadCapacity) event.target.parentElement.querySelector('b').textContent = event.target.value + event.target.dataset.unit;
 });
 $('desk-content').addEventListener('change', event => {
@@ -593,6 +1165,9 @@ $('desk-content').addEventListener('change', event => {
   if (event.target.id === 'school-select') school = Number(event.target.value);
   if (event.target.id === 'from-select') origin = Number(event.target.value);
   if (event.target.id === 'hospital-select') hospital = Number(event.target.value);
+  if (event.target.id === 'route-from' || event.target.id === 'route-to') {
+    setRouteEndpoint(event.target.id === 'route-from' ? 'from' : 'to', Number(event.target.value));
+  }
 });
 async function readRoad(id) {
   const road = state.selectedRoad;
@@ -625,7 +1200,7 @@ $('search').addEventListener('submit', event => {
   if (area) { clearScope(); setTab('overview'); focusArea(area.id); return; }
   const place = [...sites.hospitals, ...sites.schools].find(id => earth.nodes[id].name.toLowerCase().includes(query));
   if (place !== undefined) { workspaceForSite(place); return; }
-  const camera = cameras.find(item => item.name.toLowerCase().includes(query));
+  const camera = allCameras().find(item => item.name.toLowerCase().includes(query));
   if (camera) { showCamera(camera.id); return; }
   const road = earth.roads.findIndex(item => item.name.toLowerCase() === query);
   if (road >= 0) { setTab('traffic'); focusRoad(road, true); return; }
@@ -658,10 +1233,26 @@ $('analyst').addEventListener('submit', event => {
   $('desk-content').scrollTop = 0;
 });
 
-$('modal').addEventListener('close', () => { $('dialog-body').textContent = ''; showingCamera = null; });
+$('modal').addEventListener('close', () => {
+  clearTimeout(snapshotTimer);
+  appleMap?.destroy();
+  appleMap = null;
+  $('dialog-body').textContent = '';
+  showingCamera = null;
+});
 $('modal').addEventListener('click', event => {
   const action = event.target.closest('[data-modal]')?.dataset.modal;
   if (action === 'close') $('modal').close();
+  if (action === 'locate-observation') {
+    const { feed, id } = event.target.closest('[data-feed]').dataset;
+    const item = liveReadings[feed]?.items.find(row => row.id === id);
+    if (item) {
+      toggleObservation(feed, true);
+      map?.focus(item, feed === 'aircraft' ? 11.8 : 14);
+      showObservation(feed, id);
+    }
+  }
+  if (action === 'camera-alternative') showCamera('vibhavadi');
   if (action === 'map-gauges' || action === 'locate-gauge') {
     $('layer-gauges').checked = true;
     map?.setLayer('gauges', true);
@@ -701,6 +1292,22 @@ $('zoom-out').onclick = () => map?.zoom(-1);
 $('draw').onclick = () => map?.beginScope();
 $('clear-area').onclick = clearScope;
 $('sources').onclick = showSources;
+$('apple-view').onclick = async () => {
+  modal('Apple Maps', 'MAPKIT JS', '<div id="apple-preview"></div><p class="quiet" id="apple-preview-status">Loading Apple Maps…</p>' +
+    '<p><a href="' + escape($('apple-maps').href) + '" target="_blank" rel="noopener">Open in Apple Maps ↗</a></p>');
+  const status = $('apple-preview-status');
+  try {
+    const { center, zoom } = appleView;
+    appleMap = await showAppleMap($('apple-preview'), appleToken, center, Math.min(1, 0.6 * 2 ** (11 - zoom)));
+    status.textContent = appleMap ? 'Apple traffic is shown where Apple provides coverage.' : '';
+  } catch {
+    status.textContent = 'Apple Maps could not initialize. Check the configured Maps token or open Apple Maps in your browser.';
+  }
+};
+$('open-solutions').onclick = () => {
+  setTab('solutions');
+  $('desk-content').scrollTop = 0;
+};
 $('play').onclick = () => send('play');
 $('speed').onchange = () => send('speed', { speed: Number($('speed').value) });
 $('compare').onclick = () => { if (!evaluating) send('trials'); };
@@ -723,7 +1330,7 @@ window.addEventListener('keydown', event => {
     $('global-query').focus();
   }
   if (event.key === 'Escape' && !$('modal').open) clearScope();
-  if (event.code === 'Space' && event.target === document.body && !$('modal').open) {
+  if (scenarioMode && event.code === 'Space' && event.target === document.body && !$('modal').open) {
     event.preventDefault();
     send('play');
   }
@@ -732,12 +1339,21 @@ window.addEventListener('keydown', event => {
 worker.onmessage = ({ data }) => {
   switch (data.type) {
     case 'state': updateState(data); break;
+    case 'route-plan':
+      if (data.requestId !== routeRequest || !routeResult) break;
+      routePending = false;
+      routeResult.options = data.options;
+      routeOption = data.options.at(-1)?.id ?? 'direct';
+      paintRoute(true);
+      renderDesk(true);
+      break;
     case 'evaluating':
       evaluating = true;
       document.documentElement.dataset.evaluating = 'true';
       $('compare').disabled = true;
       $('compare').textContent = 'Testing plans…';
       $('next').disabled = true;
+      renderDesk(true);
       break;
     case 'accessibility': {
       if (data.requestId !== analystRequest) break;
@@ -752,11 +1368,13 @@ worker.onmessage = ({ data }) => {
       comparison = data.comparison;
       evaluating = false;
       document.documentElement.dataset.evaluating = 'false';
-      if (data.open) showResults();
+      renderDesk(true);
+      if (data.open && scenarioMode) showResults();
       else toast(comparison.best.name + ' selected');
       break;
-    case 'show-results': showResults(data.comparison); break;
+    case 'show-results': if (scenarioMode) showResults(data.comparison); break;
     case 'act':
+      if (!scenarioMode) break;
       if (data.act === 0 || data.act === 2) map?.reset();
       if (data.place !== null) map?.focus(earth.nodes[data.place], 13.7);
       setTab(({ 0: 'overview', 1: 'schools', 2: 'flood', 3: 'safety', 4: 'rescue', 5: 'overview', 6: 'lab' })[data.act]);
@@ -765,6 +1383,7 @@ worker.onmessage = ({ data }) => {
     case 'notice': toast(data.text); break;
     case 'error':
       evaluating = false;
+      routePending = false;
       $('compare').disabled = false;
       $('compare').textContent = 'Compare plans';
       toast('Simulation error: ' + data.message);
@@ -779,6 +1398,7 @@ async function boot() {
     if (!request.ok) throw new Error('The bundled OpenStreetMap extract is missing.');
     earth = await request.json();
     send('load', { earth });
+    if (scenarioMode) send('view', { active: true });
     let street;
     try {
       const result = await fetch('https://tiles.openfreemap.org/styles/positron', { signal: AbortSignal.timeout(4800) });
@@ -792,12 +1412,21 @@ async function boot() {
           $('draw').textContent = 'Selecting…';
         },
         cursor: at => { $('coords').textContent = at.lat.toFixed(4) + '° N · ' + at.lng.toFixed(4) + '° E'; },
-        imagery: setImagery, viewport: context, weather: showWeather, gauge: showRoadWater,
+        imagery: setImagery, viewport: mapContext, weather: showWeather, gauge: showRoadWater,
+        speeds: speedPresentation, incident: showStreetIncident, observation: showObservation,
         ready: () => {
           $('load-message').hidden = true;
+          map.setSimulation(scenarioMode);
           context(map.viewport());
           map.showWeather(weather?.readings ?? []);
           map.showGauges(roadWater?.gauges ?? []);
+          map.showStreetItems('street-cameras', streetCameras.items);
+          map.showStreetItems('street-incidents', streetIncidents.items);
+          map.showStreetItems('street-inventory', cameraInventory.items);
+          for (const key of Object.keys(observations)) map.setLayer(key, $('layer-' + key).checked);
+          paintObservations();
+          paintRoute();
+          map.setLayer('speeds', $('layer-speeds').checked);
         },
       }, street);
       if (state) map.update(state);

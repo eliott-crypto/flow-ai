@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parseAirportWeather, roadWaterFeed, weatherFeed, trafficFeed } from '../src/live-data.mjs';
+import { parseStreetCameras, parseStreetEvents, trafficTileUrl } from '../src/street-feeds.mjs';
+import { parseAircraft, parseAir, parseCanals, parseRain } from '../src/observation-feeds.mjs';
+import { observationStatus } from '../src/observations.mjs';
 import { createNetwork, demandProfile, Simulation } from '../src/simulation.mjs';
 import { createMonitor } from '../src/monitor.mjs';
 import { inspectAccessibility } from '../src/analyst-tools.mjs';
@@ -9,6 +12,48 @@ import { interpolateRoad } from '../src/map.mjs';
 
 const extract = JSON.parse(await readFile(new URL('../data/bangkok-arterials.json', import.meta.url), 'utf8'));
 const network = createNetwork(extract);
+
+test('observations preserve genuine zero and negative readings and flag stale data', () => {
+  const now = Date.UTC(2026, 10, 28, 13, 55);
+  const station = { code: 'test', lat: 13.75, lng: 100.55, measured_at: '2026-11-28 20:45:00', r1h: 0, wl: -1.18 };
+  const [rain] = parseRain({ stations: [station] });
+  const [missing] = parseRain({ stations: [{ ...station, r1h: null }] });
+  const [canal] = parseCanals({ stations: [station], summary: { stale: true } });
+  assert.equal(rain.value, 0);
+  assert.equal(rain.measuredAt, now - 10 * 60_000);
+  assert.equal(observationStatus('rain', rain, now), 'Current');
+  assert.equal(observationStatus('rain', missing, now), 'Unavailable');
+  assert.equal(canal.value, -1.18);
+  assert.equal(observationStatus('canals', canal, now), 'Stale');
+  const [air] = parseAir({ stations: [{ stationID: '02t', lat: 13.75, long: 100.55, AQILast: {
+    date: '2026-11-28', time: '20:00', PM25: { value: '-1' }, AQI: { aqi: '43' },
+  } }] });
+  assert.equal(air.value, null);
+  assert.equal(air.aqi, 43);
+  const plane = { lat: 13.75, lon: 100.55, flight: 'AIQ3228 ', alt_baro: 1500, seen_pos: 10 };
+  const positions = parseAircraft({ now, ac: [plane, { ...plane, seen_pos: 90 }, { ...plane, alt_baro: 'ground' }] }, now);
+  assert.equal(positions.length, 1);
+  assert.equal(positions[0].measuredAt, now - 10_000);
+  assert.equal(observationStatus('aircraft', positions[0], now + 5 * 60_000), 'Stale');
+});
+
+test('street feeds retain published images and active Bangkok reports with safe URLs', () => {
+  const location = { latitude: '13.75', longitude: '100.55', title: 'Bridge' };
+  const cameras = parseStreetCameras([
+    { ...location, camid: 'cam1', imgurl: 'https://camera1.iticfoundation.org/jpeg.cgi?camid=PER-3-008' },
+    { ...location, camid: 'cam2', imgurl: 'https://camera1.iticfoundation.org/jpeg2.php?camid=X.X.X.X:YYYY' },
+    { ...location, camid: 'cam3', imgurl: 'https://unrelated.example/jpeg.cgi?camid=other' },
+    { ...location, lat: null, latitude: '17', camid: 'outside' },
+  ]);
+  assert.deepEqual(cameras.map(camera => Boolean(camera.snapshot)), [true, false, false]);
+  const report = { ...location, start: '2026-11-28 18:00:00', stop: '2026-11-28 20:30:00' };
+  assert.deepEqual(parseStreetEvents([
+    { ...report, eid: '1' }, { ...report, eid: '2', stop: '2026-11-28 19:30:00' },
+  ], Date.UTC(2026, 10, 28, 13)).map(event => event.id), ['1']);
+  assert.match(trafficTileUrl('test', 11, 1595, 945), /^https:\/\/api\.tomtom\.com\/traffic\/map\/4\/tile\/flow\/relative0/);
+  assert.equal(trafficTileUrl('test', 11, 2048, 945), null);
+  assert.equal(trafficTileUrl('', 11, 1595, 945), null);
+});
 
 test('weather timestamps, coalesced requests and stale recovery', async () => {
   let now = Date.UTC(2026, 10, 28, 12, 35);

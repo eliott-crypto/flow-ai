@@ -1,5 +1,6 @@
 export const METRO_CENTER = [100.629, 13.764];
 export const METRO_BOUNDS = [[100.315, 13.48], [100.96, 13.98]];
+export const MAP_BOUNDS = [[100.02, 13.19], [101.25, 14.17]];
 export const SEED = 240531;
 
 export const zones = [
@@ -31,6 +32,8 @@ export const cameras = [
     provider: 'The Real Samui Webcam', kind: 'Public webcam', video: 'Q71sLS8h9a4', page: 'https://www.youtube.com/watch?v=Q71sLS8h9a4' },
   { id: 'nana', name: 'Sukhumvit Road · Soi 11', area: 'Nana', lon: 100.5562, lat: 13.7421,
     provider: 'The Real Samui Webcam', kind: 'Public webcam', video: 'UemFRPrl1hk', page: 'https://www.youtube.com/watch?v=UemFRPrl1hk' },
+  { id: 'vibhavadi', name: 'Vibhavadi Rangsit · Soi 3', area: 'Chatuchak', lon: 100.5603, lat: 13.7969,
+    provider: 'The Sunday Running BKK', kind: 'Public webcam', video: '756nk_8aZrc', page: 'https://www.youtube.com/watch?v=756nk_8aZrc' },
   { id: 'phetchaburi', name: 'Phetchaburi Road', area: 'Central Bangkok', lon: 100.5520, lat: 13.7495,
     provider: 'SkylineWebcams', kind: 'Publisher video', page: 'https://www.skylinewebcams.com/en/webcam/thailand/central-thailand/bangkok/petchaburi-road.html' },
   { id: 'doh', name: 'Bangkok highway CCTV', area: 'Bangkok and vicinity', provider: 'Thailand Department of Highways',
@@ -80,8 +83,8 @@ export function roadsForMap(extract) {
   return featureCollection(features);
 }
 
-export function findCamera(loc) {
-  return cameras.filter(camera => camera.lat !== undefined)
+export function findCamera(loc, catalog = cameras) {
+  return catalog.filter(camera => camera.lat !== undefined && (camera.snapshot || !camera.id.startsWith('itic-')))
     .map(camera => ({ camera, meters: distance(loc, camera) }))
     .sort((a, b) => a.meters - b.meters)[0];
 }

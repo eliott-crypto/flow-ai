@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createGzip } from 'node:zlib';
 import { roadWaterFeed, trafficFeed, weatherFeed } from './src/live-data.mjs';
+import { bangkokStreetFeeds, trafficTileUrl } from './src/street-feeds.mjs';
+import { createObservationFeeds } from './src/observation-feeds.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixed = new Map([
@@ -18,12 +20,20 @@ const fixed = new Map([
 
 const readWeather = weatherFeed();
 const readRoadWater = roadWaterFeed();
-const readTraffic = trafficFeed({ key: process.env.TOMTOM_API_KEY });
+const trafficKey = process.env.TOMTOM_API_KEY;
+const appleToken = process.env.APPLE_MAPKIT_TOKEN;
+const longdoKey = process.env.LONGDO_MAP_KEY;
+const longdoOrigins = longdoKey ? " https://*.longdo.com https://*.longdo.org https://*.iticfoundation.org" : "";
+const readTraffic = trafficFeed({ key: trafficKey });
+const street = bangkokStreetFeeds();
+const observed = createObservationFeeds();
 
 const csp = [
-  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:", "img-src 'self' blob: data: https://server.arcgisonline.com https://tiles.openfreemap.org",
-  "connect-src 'self' https://server.arcgisonline.com https://tiles.openfreemap.org", "frame-src https://www.youtube-nocookie.com https://www.highwaytraffic.go.th",
+  "default-src 'self'", "script-src 'self'" + longdoOrigins + (appleToken ? " https://cdn.apple-mapkit.com 'wasm-unsafe-eval'" : ""), "style-src 'self' 'unsafe-inline'" + longdoOrigins,
+  "worker-src 'self' blob:" + (appleToken ? " https://*.apple-mapkit.com" : ""),
+  "img-src 'self' blob: data: https://server.arcgisonline.com https://tiles.openfreemap.org https://camera1.iticfoundation.org" + longdoOrigins + (appleToken ? " https://*.apple-mapkit.com" : ""),
+  "connect-src 'self' https://server.arcgisonline.com https://tiles.openfreemap.org" + longdoOrigins + (appleToken ? " https://*.apple-mapkit.com blob:" : ""),
+  "frame-src https://www.youtube-nocookie.com https://www.highwaytraffic.go.th" + longdoOrigins + (appleToken ? " https://*.apple-mapkit.com" : ""),
   "object-src 'none'", "base-uri 'none'",
 ].join('; ');
 
@@ -33,9 +43,41 @@ const server = createServer(async (request, response) => {
     return;
   }
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
-  if (pathname === '/api/weather' || pathname === '/api/road-water' || pathname === '/api/traffic') {
-    const data = pathname === '/api/weather' ? await readWeather() : pathname === '/api/road-water' ? await readRoadWater()
-      : await readTraffic(Number(searchParams.get('lat')), Number(searchParams.get('lon')));
+  const tile = /^\/api\/traffic-tiles\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(pathname);
+  if (tile) {
+    const url = trafficTileUrl(trafficKey, ...tile.slice(1).map(Number));
+    if (!url) return response.writeHead(404).end();
+    try {
+      const upstream = await fetch(url, { signal: AbortSignal.timeout(6500) });
+      if (!upstream.ok || !upstream.headers.get('content-type')?.startsWith('image/png')) {
+        return response.writeHead(502).end();
+      }
+      const png = Buffer.from(await upstream.arrayBuffer());
+      return response.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=45' })
+        .end(request.method === 'HEAD' ? undefined : png);
+    } catch {
+      return response.writeHead(502).end();
+    }
+  }
+  const feeds = {
+    '/api/weather': readWeather,
+    '/api/road-water': readRoadWater,
+    '/api/traffic': () => readTraffic(Number(searchParams.get('lat')), Number(searchParams.get('lon'))),
+    '/api/street-cameras': street.cameras,
+    '/api/street-inventory': street.inventory,
+    '/api/observations': observed,
+    '/api/street-congestion': street.congestion,
+    '/api/apple-maps': () => ({ token: appleToken || null }),
+    '/api/longdo-map': () => ({ key: longdoKey || null }),
+    '/api/street-incidents': async () => {
+      const incident = await street.incidents();
+      const now = Date.now();
+      return { ...incident, flowEnabled: Boolean(trafficKey), items: incident.items.filter(item =>
+        item.end > now || (item.category === 'accident' && item.start >= now - 86_400_000)) };
+    },
+  };
+  if (Object.hasOwn(feeds, pathname)) {
+    const data = await feeds[pathname]();
     const body = JSON.stringify(data);
     response.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',

@@ -1,10 +1,11 @@
 import { inspectAccessibility } from './analyst-tools.mjs';
 import { createMonitor } from './monitor.mjs';
-import { createNetwork, Simulation, compareStrategies } from './simulation.mjs';
+import { createNetwork, Simulation, compareStrategies, planObservedRoutes } from './simulation.mjs';
 
 let graph;
 let city;
 let playing = true;
+let simulationActive = false;
 let speed = 5;
 let context = {};
 let demo = null;
@@ -99,6 +100,11 @@ self.onmessage = ({ data }) => {
     }
     if (!city) return;
     switch (data.type) {
+      case 'plan-route':
+        self.postMessage({ type: 'route-plan', requestId: data.requestId,
+          options: planObservedRoutes(graph, data.from, data.to, data.reports) });
+        return;
+      case 'view': simulationActive = data.active === true; lastTime = performance.now(); break;
       case 'play':
         if (demo?.act === acts.length - 1) demo = null;
         playing = !playing;
@@ -154,7 +160,7 @@ setInterval(() => {
   const now = performance.now();
   const elapsed = Math.min(0.6, (now - lastTime) / 1000);
   lastTime = now;
-  if (!city || !playing) return;
+  if (!city || !simulationActive || !playing) return;
   try {
     if (demo?.pauseAt != null) {
       if (now - demo.pauseAt > 8000) {
