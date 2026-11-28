@@ -26,7 +26,7 @@ Open **http://127.0.0.1:4173** in a WebGL-enabled browser such as Edge, Chrome o
 
 ## Data and methodology
 
-FLOW imports 36,187 directed links from a 27 November 2026 OpenStreetMap snapshot, including arterials, tertiary roads and selected local approaches. The model groups them into 15 geographic analysis areas. Those areas are proximity groups. Apple Maps was specific to the earlier macOS application. The browser version uses Esri World Imagery as a basemap and local OpenStreetMap geometry for the road overlay and routing.
+FLOW imports 36,187 directed links from a 27 November 2026 OpenStreetMap snapshot, including arterials, tertiary roads and selected local approaches. The model groups them into 15 geographic analysis areas. Those areas are proximity groups. FLOW uses Esri World Imagery as a basemap and local OpenStreetMap geometry for the road overlay and routing.
 
 The JavaScript simulation runs in a Web Worker. Vehicle positions, queues, closures and pickup demand are synthetic. The simulation uses four-second steps, keeps mutually exclusive signal phases with an all-red clearance, and recalculates routes when access changes. The deterministic analyst scores districts from queueing, congestion, access loss and modelled safety risk. Public camera footage remains separate from the model.
 
@@ -36,4 +36,4 @@ The map-first workflow, layered controls, camera handoff and geographic analysis
 
 Run **npm test** for browser-engine regression tests covering the real road extract, cross-city routing, closures, distributed flooding, school selection, deterministic demand, the analyst and matched trials.
 
-The browser application is in **web/**. The earlier Swift implementation remains in **Sources/**, alongside the shared OpenStreetMap extract. Use **scripts/extract-bangkok.py** with pyosmium and a Geofabrik Thailand PBF to regenerate that extract.
+The browser application is in **web/**. The OpenStreetMap extract is in **web/data/**. Use **scripts/extract-bangkok.py** with pyosmium and a Geofabrik Thailand PBF to regenerate that extract.

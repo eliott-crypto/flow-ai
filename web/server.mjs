@@ -12,7 +12,7 @@ const fixed = new Map([
   ['/style.css', ['web/style.css', 'text/css; charset=utf-8']],
   ['/vendor/maplibre-gl.js', ['node_modules/maplibre-gl/dist/maplibre-gl.js', 'text/javascript; charset=utf-8']],
   ['/vendor/maplibre-gl.css', ['node_modules/maplibre-gl/dist/maplibre-gl.css', 'text/css; charset=utf-8']],
-  ['/data/roads.json', ['Sources/FlowCore/Resources/bangkok-arterials.json', 'application/json; charset=utf-8']],
+  ['/data/roads.json', ['web/data/bangkok-arterials.json', 'application/json; charset=utf-8']],
 ]);
 
 const csp = [

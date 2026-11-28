@@ -5,7 +5,7 @@ import { createNetwork, Simulation, compareStrategies } from '../src/simulation.
 import { analyze } from '../src/analysis.mjs';
 import { roadsForMap, zones } from '../src/geography.mjs';
 
-const extract = JSON.parse(await readFile(new URL('../../Sources/FlowCore/Resources/bangkok-arterials.json', import.meta.url), 'utf8'));
+const extract = JSON.parse(await readFile(new URL('../data/bangkok-arterials.json', import.meta.url), 'utf8'));
 const network = createNetwork(extract);
 
 test('real road geometry and routing connect west and east Bangkok', () => {
