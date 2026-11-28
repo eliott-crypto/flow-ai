@@ -3,6 +3,7 @@ import { analyze } from './analysis.mjs';
 import { cameras, facility, findCamera, sites, zones } from './geography.mjs';
 import { CityMap } from './map.mjs';
 import { configureSearch, drawCheckbox } from './easy-ui.mjs';
+import { maximumRain } from './live-data.mjs';
 
 const $ = id => document.getElementById(id);
 const fmt = new Intl.NumberFormat('en');
@@ -21,6 +22,8 @@ const mapLayers = [
   ['issues', 'District issues', '#ffc478', true], ['cameras', 'Public camera pins', '#62dfd9', true],
   ['sites', 'Hospitals & schools', '#c0a8f4', true], ['vehicles', 'Street-level vehicles', '#7d91ad', true],
   ['weather', 'Weather stations', '#3a86e1', false], ['gauges', 'Road water gauges', '#005ac9', false],
+  ['canals', 'Canal water levels', '#13a9a0', false], ['river', 'Chao Phraya levels', '#4267bd', false],
+  ['rain', 'Rainfall stations', '#7657c8', false], ['reports', 'Public reports (unverified)', '#d1842f', false],
 ];
 const demoTimes = [0, 124, 248, 372, 496, 552, 1012];
 const worker = new Worker('/src/worker.mjs', { type: 'module' });
@@ -43,6 +46,7 @@ let viewportBounds = null;
 let drawFlood = false;
 let weather = null;
 let roadWater = null;
+const popnix = { canals: null, river: null, rain: null, reports: null };
 let roadReading = null;
 let roadReadingId = null;
 let scoreHistory = [];
@@ -124,6 +128,57 @@ async function refreshRoadWater() {
   }
   map?.showGauges(roadWater.gauges);
   renderDesk();
+}
+
+async function refreshPopnix() {
+  await Promise.all(Object.entries({ canals: 'canals', river: 'river', rain: 'rain', reports: 'reports' }).map(async ([kind, endpoint]) => {
+    try {
+      const response = await fetch('/api/popnix/' + endpoint, { signal: AbortSignal.timeout(9000) });
+      if (!response.ok) throw new Error('Unavailable');
+      popnix[kind] = await response.json();
+    } catch { popnix[kind] ??= { status: 'unavailable', readings: [], refreshDelayed: true, checkedAt: null }; popnix[kind].refreshDelayed = true; }
+    map?.showPopnix(kind, popnix[kind].readings);
+  }));
+  renderDesk();
+}
+
+function showPopnix(kind, id) {
+  const row = popnix[kind]?.readings.find(item => item.id === String(id));
+  if (!row) return;
+  const report = kind === 'reports';
+  const value = kind === 'canals' || kind === 'river' ? row.level + ' m MSL'
+    : kind === 'rain' ? [row.r1h, row.r3h, row.r24h].map((v, i) => (v == null ? '—' : v + ' mm') + ' / ' + [1, 3, 24][i] + 'h').join(' · ')
+      : ['Reported dry', 'Ankle', 'Mid-calf', 'Knee', 'Waist or higher'][row.depth];
+  modal(row.name, report ? 'PUBLIC REPORT · UNVERIFIED' : 'MEASURED OBSERVATION · ' + kind.toUpperCase(),
+    '<section class="mini-card"><p class="note">' + escape(value) + (row.diff == null ? '' : ' · ' + row.diff + ' m from bank') + (row.trend ? ' · trend ' + row.trend : '') + '</p>' +
+    '<p class="quiet">' + bangkokWall.format(row.measuredAt) + ' ICT · ' + row.ageMinutes + ' minutes ago · ' + escape(row.status) + (report ? ' · UNVERIFIED · ' + row.count + ' report(s)' : '') + '</p>' +
+    '<p class="quiet">Data: Drainage and Sewerage Department, Bangkok Metropolitan Administration, via <a href="https://flood.pop.in.th/" target="_blank" rel="noopener">POPNIX Flood</a>' +
+    (kind === 'river' || kind === 'rain' ? ' · Hydro-Informatics Institute (HII)' : '') + '. ' +
+    (report ? 'User-submitted and unverified; not a sensor measurement.' : 'Point measurement applies only at this station.') + '</p></section>');
+}
+
+function popnixSummary() {
+  const measured = ['canals', 'river', 'rain'].flatMap(k => popnix[k]?.readings ?? []);
+  const readings = [...measured, ...(roadWater?.gauges ?? [])];
+  const fresh = readings.filter(x => x.status === 'observed').length, stale = readings.filter(x => x.status === 'stale').length;
+  const rainRows = popnix.rain?.readings ?? [];
+  const maxRain = key => {
+    const result = maximumRain(rainRows, key);
+    return result.status === 'observed' ? result.value.toFixed(1) + ' mm max' : result.status === 'stale' ? 'Stale' : 'Unavailable';
+  };
+  const canals = popnix.canals?.readings ?? [], rivers = popnix.river?.readings ?? [];
+  const maxLevel = rows => {
+    const valid = rows.filter(x => Number.isFinite(x.level) && x.status === 'observed');
+    return valid.length ? ' · max ' + Math.max(...valid.map(x => x.level)).toFixed(2) + ' m MSL' : '';
+  };
+  const trends = ['up', 'down', 'flat'].map(trend => rivers.filter(x => x.status === 'observed' && x.trend === trend).length + ' ' + trend).join(' · ');
+  const latest = [roadWater?.lastSuccessAt, ...Object.values(popnix).map(x => x?.lastSuccessAt)].filter(Boolean).sort((a,b)=>b-a)[0];
+  const row = (kind, title, text) => '<p class="quiet"><b>' + title + ':</b> ' + text + ' <button class="link-button" data-layer-enable="' + kind + '">Show</button></p>';
+  return '<section class="mini-card"><div class="card-head"><h3>Live flood intelligence</h3><span class="pill">Observed feeds</span></div><p class="note">' + fresh + ' fresh · ' + stale + ' stale measurements</p>' +
+    row('gauges','Road flooding',(roadWater?.gauges ?? []).filter(x=>x.status==='observed' && x.depth>=5).length+' measured wet sites') +
+    row('canals','Canal water levels',canals.length+' stations · '+canals.filter(x=>x.threshold==='warn'||x.threshold==='crit').length+' at warning/critical'+maxLevel(canals)) + row('river','Chao Phraya',rivers.filter(x=>x.status==='observed').length+' fresh · '+trends+maxLevel(rivers)) +
+    row('rain','Rainfall max 1h / 3h / 24h',[maxRain('r1h'),maxRain('r3h'),maxRain('r24h')].join(' · ')) + row('reports','Public reports',(popnix.reports?.readings ?? []).length+' unverified areas') +
+    '<p class="quiet">Last successful refresh: ' + (latest ? bangkokWall.format(latest) + ' ICT' : 'not yet available') + '</p><p class="quiet">Data: Drainage and Sewerage Department, Bangkok Metropolitan Administration, via <a href="https://flood.pop.in.th/" target="_blank" rel="noopener">POPNIX Flood</a>. River and rainfall also include HII. Public reports are unverified, not measurements.</p></section>';
 }
 
 function gaugeSummary() {
@@ -365,7 +420,7 @@ function intelligenceCard() {
       'No modelled links inside the selected area.') + '</p>' +
     '<div class="button-row">' + button('Recommend actions', 'trials', undefined, true) +
     (report ? button('View area', 'area', report.id) : '') + '</div>' +
-    '<button class="link-button water-summary" data-action="water-observations">' + escape(gaugeSummary()) + ' ›</button></section>' +
+    popnixSummary() + '<button class="link-button water-summary" data-action="water-observations">' + escape(gaugeSummary()) + ' ›</button></section>' +
     '<section class="desk-section"><div class="section-label">MONITOR · ' + active.length + ' ACTIVE</div>' +
     (events.length ? events.slice(0, 4).map(event => '<button class="list-row" data-action="event" data-value="' + escape(event.key) +
       '"><span class="event-light ' + event.severity + '"></span><span class="row-title">' + escape(event.title) +
@@ -415,7 +470,7 @@ function showSources() {
     escape(earth?.source.snapshot) + ' · ' + num(earth?.roads.length) +
     ' directed road segments. Arterials, tertiary roads and some local connections inside the metro extract. <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors · ODbL 1.0</a></p></section>' +
     '<section class="mini-card"><h3>Satellite and camera providers</h3><p class="note">OpenFreeMap Positron for street tiles. Esri World Imagery for satellite display under <a href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">Esri’s service terms</a>. Street video uses the publisher’s player. Agency CCTV is available through public provider directories.</p></section>' +
-    '<section class="mini-card"><h3>Observed feeds</h3><p class="note">NOAA reports airport weather. The Drainage and Sewerage Department, Bangkok Metropolitan Administration, provides road water readings via <a href="https://flood.pop.in.th/" target="_blank" rel="noopener">POPNIX Flood</a>. Live road speed lookup uses a server-side TomTom key when configured.</p></section>' +
+    '<section class="mini-card"><h3>Observed feeds</h3><p class="note">NOAA reports airport weather. The Drainage and Sewerage Department, Bangkok Metropolitan Administration, provides road and canal readings via <a href="https://flood.pop.in.th/" target="_blank" rel="noopener">POPNIX Flood</a>; river and rainfall readings also include HII. Public flood reports are unverified. Live road speed lookup uses a server-side TomTom key when configured.</p></section>' +
     '<section class="mini-card"><h3>Analysis model</h3><p class="note">Traffic, road closures, rainfall, emergency trips and school pickup are seeded simulations. The district index adds queue (38), busy roads (22), road access (24) and peak model risk (16) points. Areas group road links by geographic proximity.</p></section>' +
     '<p class="quiet">Inspired by the map-first, layered workflow in <a href="https://github.com/bilawalsidhu/gods-eye-view" target="_blank" rel="noopener">God’s Eye View</a>.</p>');
 }
@@ -517,6 +572,8 @@ refreshWeather();
 setInterval(refreshWeather, 60_000);
 refreshRoadWater();
 setInterval(refreshRoadWater, 120_000);
+refreshPopnix();
+setInterval(refreshPopnix, 60_000);
 $('tabs').innerHTML = modules.map(([id, label]) => '<button data-tab="' + id + '" aria-pressed="' + (id === tab) +
   '" class="' + (id === tab ? 'active' : '') + '">' + label + '</button>').join('');
 $('tabs').addEventListener('click', event => { const id = event.target.closest('[data-tab]')?.dataset.tab; if (id) setTab(id); });
@@ -530,6 +587,13 @@ $('layer-list').addEventListener('change', event => {
   if (!id) return;
   map?.setLayer(id, event.target.checked);
   if (id === 'vehicles') context();
+});
+$('desk-content').addEventListener('click', event => {
+  const button = event.target.closest('[data-layer-enable]');
+  if (!button) return;
+  const id = button.dataset.layerEnable;
+  $('layer-' + id).checked = true;
+  map?.setLayer(id, true);
 });
 $('map-mode').addEventListener('click', event => {
   const choice = event.target.closest('[data-mode]');
@@ -793,11 +857,13 @@ async function boot() {
         },
         cursor: at => { $('coords').textContent = at.lat.toFixed(4) + '° N · ' + at.lng.toFixed(4) + '° E'; },
         imagery: setImagery, viewport: context, weather: showWeather, gauge: showRoadWater,
+        observation: showPopnix,
         ready: () => {
           $('load-message').hidden = true;
           context(map.viewport());
           map.showWeather(weather?.readings ?? []);
           map.showGauges(roadWater?.gauges ?? []);
+          for (const kind of ['canals', 'river', 'rain', 'reports']) map.showPopnix(kind, popnix[kind]?.readings ?? []);
         },
       }, street);
       if (state) map.update(state);

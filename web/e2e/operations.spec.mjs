@@ -12,9 +12,36 @@ test.beforeEach(async ({ page }) => {
     gauges: [{ id: 'fixture', name: 'Test road station', measuredAt: Date.now(),
       lat: 13.74, lon: 100.53, depth: 7, status: 'observed' }],
   } }));
+  const measuredAt = Date.now() - 5 * 60_000;
+  const reading = { id: 'fixture', name: 'Test POPNIX station', lat: 13.76, lon: 100.63,
+    measuredAt, ageMinutes: 5, status: 'observed', staleAfter: 3_600_000 };
+  await page.route('**/api/popnix/canals', route => route.fulfill({ json: { status: 'observed', lastSuccessAt: Date.now(), readings: [{ ...reading, level: 1.23, unit: 'm MSL', trend: 'up' }] } }));
+  await page.route('**/api/popnix/river', route => route.fulfill({ json: { status: 'observed', lastSuccessAt: Date.now(), readings: [{ ...reading, id: 'river', name: 'Test river', lat: 13.84, lon: 100.75, level: 1.8, unit: 'm MSL', trend: 'up' }] } }));
+  await page.route('**/api/popnix/rain', route => route.fulfill({ json: { status: 'observed', lastSuccessAt: Date.now(), readings: [{ ...reading, id: 'rain', name: 'Test rain', lat: 13.9, lon: 100.84, r1h: 2, r3h: 4, r24h: 8, unit: 'mm' }] } }));
+  await page.route('**/api/popnix/reports', route => route.fulfill({ json: { status: 'observed', lastSuccessAt: Date.now(), readings: [{ ...reading, id: 'report', name: 'Test public report', lat: 13.96, lon: 100.93, depth: 3, count: 2, verified: false }] } }));
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('data-ready', 'true');
   await expect(page.locator('#load-message')).toBeHidden();
+});
+
+test('POPNIX observation layers render clickable measured and unverified map markers', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await expect(page.locator('#desk-content')).toContainText('Live flood intelligence');
+  await expect(page.locator('#desk-content')).toContainText('fresh');
+  await expect(page.locator('#desk-content')).toContainText('unverified');
+  for (const label of ['Canal water levels', 'Chao Phraya levels', 'Rainfall stations', 'Public reports (unverified)']) {
+    const toggle = page.getByRole('checkbox', { name: label });
+    await toggle.evaluate(element => { element.checked = true; element.dispatchEvent(new Event('change', { bubbles: true })); });
+    await expect(toggle).toBeChecked();
+  }
+  const marker = page.locator('button.popnix-marker.canals').filter({ hasText: '1.23m' });
+  await expect(marker).toBeVisible();
+  await marker.evaluate(element => element.click());
+  await expect(page.getByRole('dialog')).toContainText('Test POPNIX station');
+  await expect(page.getByRole('dialog')).toContainText('m MSL');
+  await expect(page.getByRole('dialog')).toContainText('MEASURED OBSERVATION');
+  expect(errors).toEqual([]);
 });
 
 test('continuous operations, weather, road controls and analyst sandbox', async ({ page }) => {

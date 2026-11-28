@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createGzip } from 'node:zlib';
-import { roadWaterFeed, trafficFeed, weatherFeed } from './src/live-data.mjs';
+import { canalFeed, rainFeed, reportsFeed, riverFeed, roadWaterFeed, trafficFeed, weatherFeed } from './src/live-data.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixed = new Map([
@@ -18,6 +18,7 @@ const fixed = new Map([
 
 const readWeather = weatherFeed();
 const readRoadWater = roadWaterFeed();
+const popnixFeeds = { canals: canalFeed(), river: riverFeed(), rain: rainFeed(), reports: reportsFeed() };
 const readTraffic = trafficFeed({ key: process.env.TOMTOM_API_KEY });
 
 const csp = [
@@ -33,9 +34,11 @@ const server = createServer(async (request, response) => {
     return;
   }
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
-  if (pathname === '/api/weather' || pathname === '/api/road-water' || pathname === '/api/traffic') {
+  if (pathname === '/api/weather' || pathname === '/api/road-water' || pathname === '/api/traffic' || pathname.startsWith('/api/popnix/')) {
+    const feed = pathname.startsWith('/api/popnix/') ? popnixFeeds[pathname.slice('/api/popnix/'.length)] : null;
+    if (pathname.startsWith('/api/popnix/') && !feed) { response.writeHead(404).end('Not found'); return; }
     const data = pathname === '/api/weather' ? await readWeather() : pathname === '/api/road-water' ? await readRoadWater()
-      : await readTraffic(Number(searchParams.get('lat')), Number(searchParams.get('lon')));
+      : pathname === '/api/traffic' ? await readTraffic(Number(searchParams.get('lat')), Number(searchParams.get('lon'))) : await feed();
     const body = JSON.stringify(data);
     response.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',

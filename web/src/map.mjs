@@ -20,7 +20,7 @@ export class CityMap {
     this.extract = extract;
     this.callbacks = callbacks;
     this.roadStates = new Map();
-    this.visible = { roads: true, traffic: true, water: true, issues: true, cameras: true, sites: true, vehicles: true, risk: false, weather: false, gauges: false };
+    this.visible = { roads: true, traffic: true, water: true, issues: true, cameras: true, sites: true, vehicles: true, risk: false, weather: false, gauges: false, canals: false, river: false, rain: false, reports: false };
     this.mode = 'street';
     const streetLayers = (streetStyle?.layers ?? []).map(layer => streetColors[layer.id]
       ? { ...layer, paint: { ...layer.paint, ...streetColors[layer.id] } } : layer);
@@ -111,6 +111,7 @@ export class CityMap {
     });
     this.map.on('moveend', () => {
       this.syncMarkers();
+      for (const [kind, readings] of Object.entries(this.popnixData ?? {})) this.showPopnix(kind, readings);
       this.callbacks.viewport(this.viewport());
     });
     this.map.on('mousemove', event => {
@@ -237,7 +238,7 @@ export class CityMap {
     const detail = this.map.getZoom() > 12.7;
     const bounds = this.map.getBounds();
     for (const [id, { button, at }] of this.markers) {
-      const layer = id.startsWith('area') ? 'issues' : id.startsWith('camera') ? 'cameras' : id.startsWith('weather') ? 'weather' : 'sites';
+      const layer = id.startsWith('area') ? 'issues' : id.startsWith('camera') ? 'cameras' : id.startsWith('weather') ? 'weather' : ['canals', 'river', 'rain', 'reports'].find(x => id.startsWith(x + '-')) ?? 'sites';
       const visible = this.visible[layer] && (detail || (layer !== 'sites' && (!id.startsWith('camera') || id === 'camera-asok'))) && bounds.contains([at.lon, at.lat]);
       button.hidden = !visible;
     }
@@ -255,10 +256,40 @@ export class CityMap {
 
   showGauges(gauges) {
     if (!this.loaded) return;
+    this.gauges = gauges;
     this.map.getSource('gauges').setData(featureCollection(gauges.map(gauge => pointFeature(
       gauge, { id: gauge.id, level: gauge.status === 'observed' ? gauge.depth >= 5 ? 'water' : 'low' : 'stale' },
     ))));
     this.map.setLayoutProperty('road-gauges', 'visibility', show(this.visible.gauges));
+  }
+
+  showPopnix(kind, readings = []) {
+    if (!this.loaded) return;
+    this.popnixData ??= {};
+    this.popnixData[kind] = readings;
+    const prefix = kind + '-';
+    const current = new Set();
+    const bounds = this.map.getBounds();
+    for (const row of readings) {
+      if (!Number.isFinite(row.lat) || !Number.isFinite(row.lon)) continue;
+      if (!bounds.contains([row.lon, row.lat])) continue;
+      const id = prefix + row.id;
+      current.add(id);
+      const value = kind === 'canals' || kind === 'river' ? (row.level == null ? '—' : row.level.toFixed(2) + 'm')
+        : kind === 'rain' ? (row.r1h == null ? '—' : row.r1h + 'mm') : 'R' + row.depth;
+      const suffix = row.status === 'stale' ? ' · stale' : kind === 'reports' ? ' · unverified report' : ' · fresh';
+      const label = row.name + ' · ' + value + suffix;
+      if (!this.markers.has(id)) this.addMarker(id, row, 'site-marker popnix-marker ' + kind, label, () => this.callbacks.observation(kind, row.id));
+      const item = this.markers.get(id);
+      item.at = row; item.marker.setLngLat([row.lon, row.lat]); item.button.textContent = value;
+      item.button.classList.toggle('observation-stale', row.status === 'stale');
+      item.button.classList.toggle('observation-unverified', kind === 'reports');
+      const measured = Number.isFinite(row.measuredAt) ? new Date(row.measuredAt).toISOString() : 'time unavailable';
+      item.button.title = label + ' · ' + measured;
+      item.button.setAttribute('aria-label', label + ' · measured ' + measured);
+    }
+    for (const [id, item] of this.markers) if (id.startsWith(prefix) && !current.has(id)) { item.marker.remove(); this.markers.delete(id); }
+    this.syncMarkers();
   }
 
   update(state) {

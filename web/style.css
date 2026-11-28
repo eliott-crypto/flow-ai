@@ -277,6 +277,13 @@ dialog::backdrop{background:#35476145;backdrop-filter:blur(3px)}
 @media(max-width:690px){body{grid-template-rows:54px minmax(0,1fr) 54px}.top{grid-template-columns:auto minmax(80px,1fr) auto}.city-name{display:none}.weather small{max-width:85px}.left{left:8px;top:9px;width:149px}.right{left:8px;right:8px;top:auto;bottom:25px;height:44%;width:auto}.overview-cards{display:none}.map-nav{right:10px;bottom:48%}.legend{display:none}.credits{left:8px;right:8px}.bottom{gap:5px;padding:0 6px}.bottom .action{font-size:10px;padding:4px 6px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.001ms!important;animation-duration:.001ms!important}}
 .weather-marker{width:34px;height:23px;border-radius:7px;font-size:11px}
+.popnix-marker{min-width:34px;height:25px;padding:0 4px;border-radius:7px;font-size:9px;font-weight:800;white-space:nowrap}
+.popnix-marker.canals{border-color:#13a9a0;color:#087d77}
+.popnix-marker.river{border-color:#4267bd;color:#31549c}
+.popnix-marker.rain{border-color:#7657c8;color:#6545b4}
+.popnix-marker.reports{border-color:#d1842f;color:#9a5b15}
+.popnix-marker.observation-stale{border-style:dashed;opacity:.72}
+.popnix-marker.observation-unverified{border-style:dotted}
 #insights-card .note{margin-top:7px}
 .event-light{width:7px;height:7px;border-radius:50%;background:#da9a31;flex:none}
 .event-light.high{background:#d5374c}
