@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FLOW Bangkok · Mobility Intelligence</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="identity"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><strong>FLOW</strong></div>
+    <div class="city-name"><b>Bangkok</b><span>มหานครกรุงเทพ</span></div>
+    <div class="top-status"><span id="imagery-status" class="tag"><i></i> LOADING SATELLITE</span><span class="tag synthetic"><i></i> SIMULATION</span></div>
+    <div class="clock"><b id="clock">15:30:00</b> <span>ICT</span></div>
+    <button id="demo" class="action primary" disabled>Start demo</button>
+  </header>
+  <main id="workspace">
+    <div id="map" aria-label="Interactive Bangkok satellite map"></div>
+    <div id="load-message" role="status">Loading Bangkok road network…</div>
+    <div class="map-vignette" aria-hidden="true"></div>
+    <aside class="left panel" aria-label="Map tools">
+      <div class="panel-top"><p class="eyebrow">FLOW / BANGKOK</p><h1>Metro operations</h1></div>
+      <div class="controls-section">
+        <div class="section-label">VIEW</div>
+        <div class="segmented" id="map-mode" aria-label="Basemap">
+          <button data-mode="satellite" class="active">Satellite</button><button data-mode="night">Night</button><button data-mode="roads">Roads</button>
+        </div>
+        <div class="map-actions">
+          <button class="action" id="tilt">Tilt map</button><button class="action" id="fit">Full metro</button>
+        </div>
+      </div>
+      <div class="controls-section">
+        <div class="section-label">INTELLIGENCE LAYERS</div>
+        <div id="layer-list"></div>
+      </div>
+      <div class="controls-section last">
+        <div class="section-label">ANALYSIS AREA</div>
+        <button class="action full" id="draw">Select map area</button>
+        <button class="link-button" id="clear-area" hidden>Clear area</button>
+        <p id="area-status" class="quiet">Greater Bangkok</p>
+      </div>
+    </aside>
+    <section class="map-status" aria-label="Network metrics">
+      <div><small>IN MOTION</small><strong id="active-count">—</strong><span>vehicles</span></div>
+      <div><small>QUEUED</small><strong id="queue-count">—</strong><span>vehicles</span></div>
+      <div><small>ROAD ACCESS</small><strong id="open-count">—</strong><span>links open</span></div>
+      <div><small>MEAN DELAY</small><strong id="delay-count">—</strong><span>sec / trip</span></div>
+    </section>
+    <div class="map-nav" aria-label="Map navigation">
+      <button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-out" aria-label="Zoom out">−</button><button id="home" aria-label="Return to Bangkok overview">⌂</button>
+    </div>
+    <aside class="right panel" aria-label="Intelligence desk">
+      <div class="panel-top desk-title"><div><p class="eyebrow">CITY INTELLIGENCE</p><h2>Analysis desk</h2></div><button id="sources" class="action compact">Sources</button></div>
+      <nav id="tabs" class="tabs" aria-label="Workspaces"></nav>
+      <div id="desk-content" class="desk-scroll"></div>
+      <form id="analyst" class="analyst">
+        <label for="question">ASK FLOW <span>LOCAL ANALYSIS</span></label>
+        <div><input id="question" type="text" maxlength="150" placeholder="Compare Asok and Bang Na" autocomplete="off"><button class="action primary" type="submit">Ask</button></div>
+      </form>
+    </aside>
+    <div class="legend"><span><i class="c-busy"></i>Busy</span><span><i class="c-severe"></i>Severe</span><span><i class="c-closed"></i>Closed</span><span><i class="c-wet"></i>Flood</span><span><i class="c-route"></i>Priority route</span></div>
+    <div class="credits"><span id="coords">13.7640° N · 100.6290° E</span><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a><a id="imagery-credit" href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">© Esri, Maxar, Earthstar Geographics and GIS User Community</a></div>
+    <div id="toast" role="status" hidden></div>
+  </main>
+  <footer class="bottom">
+    <div class="playback">
+      <button id="play" class="action compact" aria-label="Pause simulation">Pause</button><button id="reset" class="action compact">Reset</button>
+      <label for="speed" class="sr-only">Playback speed</label><select id="speed"><option value="1">1×</option><option value="5" selected>5×</option><option value="10">10×</option><option value="30">30×</option></select>
+    </div>
+    <div class="timeline">
+      <div class="timeline-label"><span id="timeline-name">SCENARIO CLOCK</span><b id="timeline-time">+00m 00s</b></div>
+      <div class="track"><div id="progress"></div><div id="stage-points" aria-hidden="true"></div></div>
+    </div>
+    <button id="next" class="action compact" hidden>Next act</button>
+    <button id="compare" class="action compact" disabled>Compare plans</button>
+  </footer>
+  <dialog id="modal"><div id="dialog-body"></div></dialog>
+  <script src="/vendor/maplibre-gl.js"></script>
+  <script type="module" src="/src/app.mjs"></script>
+</body>
+</html>

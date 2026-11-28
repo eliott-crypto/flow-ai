@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 enum Module: String, CaseIterable, Identifiable {
     case overview = "Overview", traffic = "Traffic", emergency = "Emergency"
     case safety = "Safety", flood = "Flood", schools = "Schools"
-    case lab = "Simulation Lab", sources = "Data Sources"
+    case cameras = "Cameras", lab = "Simulation Lab", sources = "Data Sources"
     var id: String { rawValue }
     var topic: Topic? { Topic(rawValue: rawValue) }
     var icon: String {
@@ -18,6 +18,7 @@ enum Module: String, CaseIterable, Identifiable {
         case .safety: "shield.lefthalf.filled"
         case .flood: "drop"
         case .schools: "graduationcap"
+        case .cameras: "video"
         case .lab: "slider.horizontal.3"
         case .sources: "externaldrive.connected.to.line.below"
         }
@@ -26,6 +27,7 @@ enum Module: String, CaseIterable, Identifiable {
 
 enum MapLayer: String, CaseIterable, Identifiable {
     case traffic = "Road congestion", vehicles = "Vehicles", signals = "Signals", risk = "Motorcycle risk"
+    case cameras = "Public cameras", incidents = "District issues"
     case flood = "Flood extent", sites = "Hospitals and schools", routes = "Emergency routes"
     var id: String { rawValue }
     var color: Color {
@@ -37,31 +39,34 @@ enum MapLayer: String, CaseIterable, Identifiable {
         case .flood: Theme.blue
         case .sites: Theme.violet
         case .routes: Theme.cyan
+        case .cameras: Theme.cyan
+        case .incidents: Theme.amber
         }
     }
 }
 
 enum Basemap: String, CaseIterable, Codable, Identifiable {
-    case vector = "Offline schematic", standard = "Apple Standard", satellite = "Apple Satellite", hybrid = "Apple Hybrid"
+    case vector = "Offline road map", standard = "Apple Standard", satellite = "Apple Satellite", hybrid = "Apple Hybrid"
     var id: String { rawValue }
     var isApple: Bool { self != .vector }
 }
 
 struct Camera: Equatable {
-    var target = RoadNetwork.corridorCenter
-    var width = 6_800.0
+    var target = RoadNetwork.skylineCenter
+    var width = 73_000.0
     var heading = 0.0
     var pitch = 0.0
     var revision = 0
 }
 
 enum Sheet: String, Identifiable {
-    case settings, comparison
+    case settings, comparison, camera
     var id: String { rawValue }
 }
 
 @MainActor @Observable final class ConsoleStore {
-    var city = City()
+    private let startingCity = City(network: .metropolitan)
+    var city: City
     var module = Module.overview
     var events: [CityEvent] = []
     var comparison: Comparison?
@@ -69,7 +74,7 @@ enum Sheet: String, Identifiable {
     var playback = true
     var speed = 5
     var layers = Set(MapLayer.allCases)
-    var basemap = BuildVerification.outputDirectory == nil ? Basemap.standard : Basemap.vector {
+    var basemap = BuildVerification.outputDirectory == nil ? Basemap.satellite : Basemap.vector {
         didSet {
             if basemap.isApple && !oldValue.isApple { appleStatus = "Connecting" }
         }
@@ -79,7 +84,13 @@ enum Sheet: String, Identifiable {
     var camera = Camera()
     var selectedRoad: Int?
     var selectedEvent: Topic?
-    var expanded: Set<Topic> = []
+    var expanded: Set<String> = []
+    var selectedDistrict: Int?
+    var selectedEventID: String?
+    var floodDetour: [Int] = []
+    var selectedCamera: StreetCamera?
+    var feedStatus = FeedStatus.loading
+    var schoolSite = RoadNetwork.school
     var showLayers = false
     var presentation = false
     var evaluating = false
@@ -88,22 +99,28 @@ enum Sheet: String, Identifiable {
     var history: [Metrics] = []
     var dispatchOrigin = 4
     var dispatchDestination = 17
+    var dispatchOrigins: [Int] {
+        city.network.ambulanceOrigins.contains(dispatchOrigin)
+            ? city.network.ambulanceOrigins : [dispatchOrigin] + city.network.ambulanceOrigins
+    }
     var frames: [Int: Geo] = [:]
     var lastFrame = Date()
     var markers: [Int: String] = [:]
     private var monitor = EventMonitor()
     @ObservationIgnored private var lastPulse = Date()
     @ObservationIgnored private var credit = 0.0
+    @ObservationIgnored private var lastEventScan = -1
     @ObservationIgnored private var decisionElapsed = 0.0
     @ObservationIgnored private var trialID = UUID()
     @ObservationIgnored private var trialTask: Task<Void, Never>?
 
     init() {
+        city = startingCity
         events = monitor.scan(city)
         history = [city.metrics]
         markers = [0: "Scenario reset"]
         if BuildVerification.outputDirectory == nil,
-           let data = UserDefaults.standard.data(forKey: "flow.preferences"),
+           let data = UserDefaults.standard.data(forKey: "flow.map.preferences.v2"),
            let prefs = try? JSONDecoder().decode(Preferences.self, from: data) {
             basemap = prefs.basemap
             providerTraffic = prefs.providerTraffic
@@ -119,22 +136,48 @@ enum Sheet: String, Identifiable {
         guard BuildVerification.outputDirectory == nil else { return }
         let prefs = Preferences(basemap: basemap, providerTraffic: providerTraffic)
         if let data = try? JSONEncoder().encode(prefs) {
-            UserDefaults.standard.set(data, forKey: "flow.preferences")
+            UserDefaults.standard.set(data, forKey: "flow.map.preferences.v2")
         }
     }
 
     var viewEvents: [CityEvent] {
-        guard let topic = module.topic else { return events }
-        return events.filter { $0.id == topic }
+        events.filter { event in
+            (module.topic == nil || event.topic == module.topic)
+                && (selectedDistrict == nil || event.districtID == nil || event.districtID == selectedDistrict)
+        }
+    }
+
+    var eventPins: [CityEvent] {
+        guard layers.contains(.incidents) else { return [] }
+        return viewEvents.filter { $0.severity != .resolved }
     }
 
     var activeAct: DemoAct? { demo?.act }
-    var floodDetour: [Int] {
+
+    func showCamera(_ camera: StreetCamera, center: Bool = false) {
+        selectedCamera = camera
+        feedStatus = .loading
+        if center, let point = camera.point { focus(point, width: 2200) }
+        sheet = .camera
+    }
+
+    func updateFloodDetour() {
         guard layers.contains(.flood), layers.contains(.routes),
               module == .flood || selectedEvent == .flood,
-              city.parameters.rain > 0 || !city.manualClosures.isEmpty else { return [] }
-        return city.route(from: 4, to: 7) ?? []
+              city.parameters.rain > 0 || !city.manualClosures.isEmpty else { floodDetour = []; return }
+        if city.network.isMetro, let district = selectedDistrict, RoadNetwork.districts.indices.contains(district), district != 0 {
+            let center = RoadNetwork.districts[district].point
+            let anchors = city.network.connectivityAnchors.sorted {
+                city.network.nodes[$0].point.distance(to: center) < city.network.nodes[$1].point.distance(to: center)
+            }
+            if let from = anchors.first, let to = anchors.dropFirst().first {
+                floodDetour = city.route(from: from, to: to) ?? []
+                return
+            }
+        }
+        floodDetour = city.route(from: 4, to: 7) ?? []
     }
+
     var clock: String { Self.clock(city.time) }
 
     static func clock(_ time: Int) -> String {
@@ -146,23 +189,33 @@ enum Sheet: String, Identifiable {
         self.module = module
         selectedRoad = nil
         selectedEvent = module.topic
+        selectedEventID = nil
+        selectedDistrict = nil
+        updateFloodDetour()
         switch module {
         case .overview:
             layers.formUnion([.traffic, .vehicles, .signals, .sites])
         case .traffic: layers.insert(.traffic)
         case .emergency: layers.formUnion([.routes, .sites])
         case .safety: layers.insert(.risk)
-        case .flood: layers.insert(.flood)
+        case .flood: layers.formUnion([.flood, .routes])
+        case .cameras: layers.insert(.cameras)
         case .schools: layers.insert(.sites)
         default: break
         }
     }
 
     func focus(_ event: CityEvent) {
-        selectedEvent = event.id
+        selectedEvent = event.topic
+        selectedEventID = event.id
         selectedRoad = nil
         expanded.insert(event.id)
-        focus(event.point, width: event.id == .flood ? 3200 : 2400)
+        if event.topic == .flood { selectedDistrict = event.districtID }
+        if let section = Module(rawValue: event.topic.rawValue), module != .overview && module != section {
+            module = section
+        }
+        updateFloodDetour()
+        focus(event.point, width: event.topic == .flood ? 6500 : 2900)
     }
 
     func focus(_ target: Geo, width: Double) {
@@ -170,18 +223,22 @@ enum Sheet: String, Identifiable {
     }
 
     func cityView() {
-        focus(RoadNetwork.bangkokCenter, width: 18_500)
+        selectedDistrict = nil
+        updateFloodDetour()
+        focus(city.network.isMetro ? RoadNetwork.skylineCenter : RoadNetwork.bangkokCenter,
+              width: city.network.isMetro ? 73_000 : 18_500)
     }
 
     func corridorView() { focus(RoadNetwork.corridorCenter, width: 6_800) }
     func zoom(_ factor: Double) {
-        camera.width = min(25_000, max(700, camera.width * factor))
+        camera.width = min(115_000, max(700, camera.width * factor))
         camera.revision += 1
     }
 
     func selectRoad(_ id: Int) {
         selectedRoad = id
         selectedEvent = nil
+        selectedEventID = nil
     }
 
     func reset(start: Bool = true) {
@@ -189,7 +246,7 @@ enum Sheet: String, Identifiable {
         trialTask = nil
         trialID = UUID()
         evaluating = false
-        city = City()
+        city = startingCity
         demo = nil
         comparison = nil
         playback = start
@@ -198,7 +255,12 @@ enum Sheet: String, Identifiable {
         module = .overview
         selectedRoad = nil
         selectedEvent = nil
+        selectedEventID = nil
+        selectedDistrict = nil
         expanded = []
+        schoolSite = RoadNetwork.school
+        dispatchOrigin = 4
+        dispatchDestination = 17
         frames = [:]
         credit = 0
         decisionElapsed = 0
@@ -207,7 +269,7 @@ enum Sheet: String, Identifiable {
         markers = [0: "Scenario reset"]
         history = [city.metrics]
         refresh()
-        corridorView()
+        cityView()
     }
 
     func startDemo() {
@@ -264,7 +326,7 @@ enum Sheet: String, Identifiable {
         credit += elapsed * Double(speed)
         guard credit >= Double(City.stepSeconds) else { return }
         frames = Dictionary(uniqueKeysWithValues: city.vehicles.compactMap { v in
-            guard let edge = v.edge else { return nil }
+            guard (camera.width < 13_000 || v.kind == .ambulance), let edge = v.edge else { return nil }
             return (v.id, city.network.roads[edge].position(v.progress, leftOffset: 4))
         })
         lastFrame = now
@@ -281,7 +343,8 @@ enum Sheet: String, Identifiable {
            let v = city.vehicles.first(where: { $0.id == city.dispatch?.id }), let edge = v.edge {
             focus(city.network.roads[edge].position(v.progress), width: 3400)
         }
-        refresh(sample: city.time / 12 != (history.last?.time ?? 0) / 12)
+        let sample = city.time / 12 != (history.last?.time ?? 0) / 12
+        refresh(sample: sample, scansIssues: city.time - lastEventScan >= 8)
     }
 
     func visualPosition(_ v: Vehicle, at date: Date) -> Geo? {
@@ -301,7 +364,7 @@ enum Sheet: String, Identifiable {
         switch act {
         case .pickup: focus(city.network.nodes[RoadNetwork.school].point, width: 3800)
         case .rain: focus(RoadNetwork.floodCenter, width: 4450)
-        case .safety: if let risk = Intelligence.observe(city).first(where: { $0.id == .safety }) { focus(risk.point, width: 3600) }
+        case .safety: if let risk = Intelligence.observe(city).first(where: { $0.topic == .safety && ($0.districtID == 0 || $0.districtID == nil) }) { focus(risk.point, width: 3600) }
         case .rescue: focus(city.network.nodes[4].point, width: 4300)
         case .optimise:
             select(.overview)
@@ -315,8 +378,12 @@ enum Sheet: String, Identifiable {
         }
     }
 
-    func refresh(sample: Bool = false) {
-        events = monitor.scan(city)
+    func refresh(sample: Bool = false, scansIssues: Bool = true) {
+        if scansIssues {
+            lastEventScan = city.time
+            events = monitor.scan(city)
+            updateFloodDetour()
+        }
         if sample {
             history.append(city.metrics)
             if history.count > 120 { history.removeFirst(history.count - 120) }
@@ -379,9 +446,9 @@ enum Sheet: String, Identifiable {
 
     func triggerSchool() {
         guard !evaluating else { return }
-        city.triggerSchool()
+        city.triggerSchool(site: schoolSite)
         markers[city.time] = "School pickup"
-        focus(city.network.nodes[RoadNetwork.school].point, width: 3650)
+        focus(city.network.nodes[city.pickupSite].point, width: 3650)
         refresh()
     }
 

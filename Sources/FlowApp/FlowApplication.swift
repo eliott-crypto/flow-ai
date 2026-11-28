@@ -66,6 +66,8 @@ struct ConsoleView: View {
             switch sheet {
             case .settings: SettingsPanel(store: store)
             case .comparison: ComparisonPanel(store: store)
+            case .camera:
+                if let camera = store.selectedCamera { CameraSheet(store: store, camera: camera).id(camera.id) }
             }
         }
     }
@@ -151,7 +153,7 @@ private struct Sidebar: View {
                         Text(module.rawValue).font(.system(size: 12.5, weight: active ? .semibold : .medium))
                             .foregroundStyle(active ? Theme.text : Theme.muted)
                         Spacer(minLength: 0)
-                        if let topic = module.topic, store.events.contains(where: { $0.id == topic && $0.severity != .resolved }) {
+                        if let topic = module.topic, store.events.contains(where: { $0.topic == topic && $0.severity != .resolved }) {
                             Circle().fill(topic.color).frame(width: 5, height: 5)
                         }
                     }
@@ -170,7 +172,7 @@ private struct Sidebar: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Model boundary", systemImage: "square.dashed").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.muted)
-                Text("Asok corridor").font(.system(size: 13, weight: .semibold))
+                Text(store.city.network.isMetro ? "Greater Bangkok" : "Asok corridor").font(.system(size: 13, weight: .semibold))
                 Text("\(store.city.network.nodes.count) junctions / \(store.city.network.roads.count) links").micro(Theme.subtle, size: 8)
             }
             .padding(11).frame(maxWidth: .infinity, alignment: .leading)
@@ -200,16 +202,20 @@ private struct MapStage: View {
                             Image(systemName: "scope").font(.system(size: 10, weight: .semibold))
                             Text("BANGKOK DIGITAL TWIN").micro(Theme.cyan)
                         }.foregroundStyle(Theme.cyan)
-                        Text("Asok Corridor").font(.system(size: 27, weight: .bold)).tracking(-0.7)
-                        Text("Sukhumvit · Phetchaburi · Rama IV").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                        Text(store.camera.width < 12_000 && store.demo != nil ? "Scenario area" : "Bangkok Metro").font(.system(size: 27, weight: .bold)).tracking(-0.7)
+                        Text(store.selectedDistrict.map { RoadNetwork.districts[$0].name } ?? "Traffic and district issues").font(.system(size: 11)).foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 13).padding(.vertical, 10)
                     .background(Theme.background.opacity(0.84), in: RoundedRectangle(cornerRadius: 7))
                     Spacer()
                     VStack(alignment: .trailing, spacing: 7) {
-                        Button { store.showLayers.toggle() } label: { Label("Layers", systemImage: "square.3.layers.3d") }
-                            .buttonStyle(ConsoleButton(compact: true))
-                            .popover(isPresented: $store.showLayers, arrowEdge: .top) { LayerPanel(store: store) }
+                        HStack(spacing: 7) {
+                            Button { store.select(.cameras) } label: { Label("Cameras", systemImage: "video") }
+                                .buttonStyle(ConsoleButton(compact: true))
+                            Button { store.showLayers.toggle() } label: { Label("Layers", systemImage: "square.3.layers.3d") }
+                                .buttonStyle(ConsoleButton(compact: true))
+                                .popover(isPresented: $store.showLayers, arrowEdge: .top) { LayerPanel(store: store) }
+                        }
                         StatusTag(title: store.demo != nil ? "SCENARIO DEMO" : "MANUAL SCENARIO", color: Theme.blue, dot: false)
                     }
                 }
@@ -221,9 +227,16 @@ private struct MapStage: View {
                 HStack(alignment: .bottom) {
                     VStack(alignment: .leading, spacing: 8) {
                         MapLegend(detour: !store.floodDetour.isEmpty)
-                        Text(store.basemap.isApple && store.appleStatus == "Available"
-                             ? (store.providerTraffic ? "Apple Maps + provider traffic  ·  Schematic simulation links" : "Apple Maps  ·  Schematic simulation links")
-                             : "Offline schematic  ·  Approximate roads and geographic anchors")
+                        HStack(spacing: 6) {
+                            Text(store.basemap.isApple && store.appleStatus == "Available" ? store.basemap.rawValue : "Offline road map")
+                            if store.city.network.isMetro {
+                                Text("·")
+                                Link("© OpenStreetMap contributors", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                                    .foregroundStyle(Theme.text)
+                            } else {
+                                Text("· Asok schematic")
+                            }
+                        }
                         .font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.muted)
                         .padding(.horizontal, 7).padding(.vertical, 4).background(Theme.background.opacity(0.88), in: RoundedRectangle(cornerRadius: 4))
                     }

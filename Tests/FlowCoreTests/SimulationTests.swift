@@ -182,7 +182,7 @@ final class SimulationTests: XCTestCase {
         XCTAssertEqual(city.time, DemoAct.optimise.startsAt)
         XCTAssertLessThan(city.metrics.accessibleRoads, city.network.roads.count)
         XCTAssertLessThan(city.schoolReleased, city.pickups.count)
-        let topics = Set(Intelligence.observe(city).map(\.id))
+        let topics = Set(Intelligence.observe(city).map(\.topic))
         XCTAssertEqual(topics, Set(Topic.allCases))
         let first = Intelligence.evaluate(city)
         let second = Intelligence.evaluate(city)

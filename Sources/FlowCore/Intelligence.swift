@@ -10,7 +10,9 @@ public enum Severity: String, Codable, Sendable {
 }
 
 public struct CityEvent: Identifiable, Sendable {
-    public let id: Topic
+    public let topic: Topic
+    public let districtID: Int?
+    public var id: String { "\(topic.rawValue)-\(districtID ?? -1)" }
     public let title: String
     public let severity: Severity
     public let location: String
@@ -23,7 +25,7 @@ public struct CityEvent: Identifiable, Sendable {
 }
 
 public struct EventMonitor: Sendable {
-    private var onset: [Topic: Int] = [:]
+    private var onset: [String: Int] = [:]
 
     public init() {}
 
@@ -33,7 +35,7 @@ public struct EventMonitor: Sendable {
         onset = onset.filter { detected.contains($0.key) }
         return candidates.map { event in
             if onset[event.id] == nil { onset[event.id] = event.time }
-            return CityEvent(id: event.id, title: event.title, severity: event.severity, location: event.location,
+            return CityEvent(topic: event.topic, districtID: event.districtID, title: event.title, severity: event.severity, location: event.location,
                              point: event.point, evidence: event.evidence, impact: event.impact, action: event.action,
                              quality: event.quality, time: onset[event.id] ?? event.time)
         }
@@ -83,9 +85,34 @@ public enum Intelligence {
         let graph = city.network
         let m = city.metrics
         var events: [CityEvent] = []
-        let roads = graph.roads.filter { !city.edges[$0.id].closed }
-        let pressure = { (id: Int) in Double(city.edges[id].queue) + city.edges[id].saturation * 11 + (city.edges[id].obstructed ? 8 : 0) }
-        if let road = roads.max(by: { pressure($0.id) < pressure($1.id) }) {
+        let groupCount = graph.isMetro ? RoadNetwork.districts.count : 1
+        var traffic = Array<Road?>(repeating: nil, count: groupCount)
+        var trafficScores = Array(repeating: 0.0, count: groupCount)
+        var safety = traffic
+        var safetyScores = trafficScores
+        var wetLinks = Array(repeating: 0, count: groupCount)
+        var closedLinks = wetLinks
+        for road in graph.roads {
+            let group = graph.isMetro ? graph.roadDistricts[road.id] : 0
+            let state = city.edges[road.id]
+            if state.flood > 0.10 { wetLinks[group] += 1 }
+            if state.closed {
+                closedLinks[group] += 1
+                continue
+            }
+            let score = Double(state.queue) + state.saturation * 11 + (state.obstructed ? 8 : 0)
+            if score >= 4 && score > trafficScores[group] {
+                traffic[group] = road
+                trafficScores[group] = score
+            }
+            if state.risk.score >= 16 && state.risk.score > safetyScores[group] {
+                safety[group] = road
+                safetyScores[group] = state.risk.score
+            }
+        }
+        for (group, road) in traffic.enumerated() {
+            guard let road else { continue }
+            let district = graph.isMetro ? RoadNetwork.districts[group] : nil
             let state = city.edges[road.id]
             let blocked = graph.outgoing[road.to].filter { city.edges[$0].closed || city.edges[$0].saturation >= 0.85 }.count
             let crossing = graph.incoming[road.to].filter { graph.roads[$0].phase != road.phase }
@@ -96,60 +123,63 @@ public enum Intelligence {
                           signal != road.phase ? "approach held by signal" : nil,
                           abs(crossing - state.queue) >= 4 ? "uneven approach demand" : nil].compactMap { $0 }
             let impact = causes.isEmpty ? "\(m.spillbacks) spillback links across the network." : causes.joined(separator: " · ")
-            if pressure(road.id) >= 4 {
-                events.append(CityEvent(id: .traffic, title: state.obstructed ? "Lane capacity reduced" : "Traffic pressure",
-                    severity: state.queue >= 11 || state.obstructed ? .elevated : .advisory,
-                    location: road.name, point: graph.nodes[road.to].point,
-                    evidence: "\(state.queue) queued · \(Int(state.saturation * 100))% occupied · \(Int(state.speed * 3.6)) km/h model speed.",
-                    impact: impact, action: state.obstructed ? "Clear obstruction" : "Reallocate green time",
-                    quality: "Simulated vehicle positions and phases", time: city.time))
-            }
+            events.append(CityEvent(topic: .traffic, districtID: district?.id, title: state.obstructed ? "Lane capacity reduced" : "Traffic pressure",
+                severity: state.queue >= 11 || state.obstructed ? .elevated : .advisory,
+                location: district.map { "\($0.name) · \(road.name)" } ?? road.name,
+                point: road.position(road.length * 0.86),
+                evidence: "\(state.queue) queued · \(Int(state.saturation * 100))% occupied · \(Int(state.speed * 3.6)) km/h model speed.",
+                impact: impact, action: state.obstructed ? "Clear obstruction" : "Reallocate green time",
+                quality: "Simulated vehicle positions and phases", time: city.time))
         }
         if let mission = city.dispatch {
             let coupling = [m.accessibleRoads < graph.roads.count ? "closures" : nil,
                             city.schoolStart != nil ? "pickup demand" : nil,
                             city.parameters.visibility < 0.9 ? "reduced visibility" : nil].compactMap { $0 }
-            events.append(CityEvent(id: .emergency, title: mission.arrived == nil ? "Ambulance dispatched" : "Ambulance arrived",
+            events.append(CityEvent(topic: .emergency, districtID: nil, title: mission.arrived == nil ? "Ambulance dispatched" : "Ambulance arrived",
                 severity: mission.arrived == nil ? .critical : .resolved, location: graph.nodes[mission.destination].name,
                 point: graph.nodes[mission.origin].point,
                 evidence: "\(m.emergencyState) · \(mission.reroutes) reroutes · \(m.priorityIntersections) priority junctions.",
                 impact: coupling.isEmpty ? "Current queues and signal delays shape the route." : "Route responds to " + coupling.joined(separator: ", ") + ".",
                 action: "Request green corridor", quality: "Dynamic routing and simulated dispatch", time: mission.time))
         }
-        if let road = roads.max(by: { city.edges[$0.id].risk.score < city.edges[$1.id].risk.score }),
-           city.edges[road.id].risk.score >= 16 {
+        for (group, road) in safety.enumerated() {
+            guard let road else { continue }
+            let district = graph.isMetro ? RoadNetwork.districts[group] : nil
             let s = city.edges[road.id]
             let f = s.risk
             let factors = f.contributions.map { "\($0.0.lowercased()) \(Int($0.1))" }.joined(separator: ", ")
-            events.append(CityEvent(id: .safety, title: "Motorcycle conflict exposure", severity: f.score >= 34 ? .elevated : .advisory,
-                location: graph.nodes[road.to].name, point: graph.nodes[road.to].point,
+            events.append(CityEvent(topic: .safety, districtID: district?.id, title: "Motorcycle conflict exposure",
+                severity: f.score >= 34 ? .elevated : .advisory, location: district.map { "\($0.name) · \(road.name)" } ?? graph.nodes[road.to].name,
+                point: road.position(road.length * 0.82),
                 evidence: "\(Int(f.score))/100 indicator · \(s.motorcycles) motorcycles · \(s.braking) hard-braking samples.",
-                impact: "Weighted contributions · \(factors).",
-                action: "Calm conflict approaches", quality: "Model-based indicator", time: city.time))
+                impact: "Weighted contributions · \(factors).", action: "Calm conflict approaches",
+                quality: "Model-based indicator", time: city.time))
         }
-        if city.parameters.rain > 0 || !city.manualClosures.isEmpty {
-            let shut = graph.roads.count - m.accessibleRoads
-            let wet = city.edges.filter { $0.flood > 0.10 }.count
-            let detour = city.route(from: 4, to: 7)
-            let modeledETA = detour.map { Int(city.eta($0, kind: .car) / 60) }
-            let point = city.manualClosures.sorted().first.map { graph.roads[$0].position(graph.roads[$0].length / 2) } ?? RoadNetwork.floodCenter
-            events.append(CityEvent(id: .flood, title: city.parameters.rain > 0 ? "Rainfall disrupting roads" : "Manual road closure",
-                severity: shut > 0 ? .critical : .elevated, location: "Phetchaburi corridor", point: point,
-                evidence: "\(wet) wet directed links · \(shut) closed · peak depth \(Int(city.floodDepth * 100)) cm.",
-                impact: modeledETA.map { "Phetchaburi West to Ital Thai detour · about \($0) min." } ?? "No modeled connection from Phetchaburi West to Ital Thai.",
+        for group in 0..<groupCount where wetLinks[group] > 0 || closedLinks[group] > 0 {
+            let district = graph.isMetro ? RoadNetwork.districts[group] : nil
+            let shut = closedLinks[group]
+            let wet = wetLinks[group]
+            let manual = city.manualClosures.sorted().first { !graph.isMetro || graph.roadDistricts[$0] == group }
+            let point = manual.map { graph.roads[$0].position(graph.roads[$0].length / 2) } ?? district?.point ?? RoadNetwork.floodCenter
+            let location = district?.name ?? "Phetchaburi corridor"
+            events.append(CityEvent(topic: .flood, districtID: district?.id, title: wet > 0 ? "Rainfall disrupting roads" : "Manual road closure",
+                severity: shut > 0 ? .critical : .elevated, location: location, point: point,
+                evidence: "\(wet) wet directed links · \(shut) closed · scenario peak \(Int(city.floodDepth * 100)) cm.",
+                impact: shut > 0 ? "Routing removes closed links. Select this issue to see a route through the area."
+                    : "Wet roads slow traffic and reduce space for incoming vehicles.",
                 action: "Distribute detour traffic", quality: "Synthetic rainfall and road exposure assumptions", time: city.rainStart ?? city.time))
         }
         if let start = city.schoolStart {
             let waiting = city.pickups.count - city.schoolReleased
             let peak = city.schoolDemand(staggered: city.strategy.stagger).max() ?? 0
-            events.append(CityEvent(id: .schools, title: "Pickup demand surge", severity: waiting > 0 || m.schoolQueued > 3 ? .elevated : .resolved,
-                location: "Prasarnmit", point: graph.nodes[RoadNetwork.school].point,
+            events.append(CityEvent(topic: .schools, districtID: nil, title: "Pickup demand surge", severity: waiting > 0 || m.schoolQueued > 3 ? .elevated : .resolved,
+                location: graph.nodes[city.pickupSite].name, point: graph.nodes[city.pickupSite].point,
                 evidence: "\(city.pickups.count) synthetic pickups · \(waiting) yet to depart · \(peak)/min departure peak.",
                 impact: "\(m.schoolQueued) queued on pickup approaches or awaiting network entry · \(m.schoolArrivals) arrivals served.",
                 action: "Stagger and distribute pickup", quality: "Synthetic participants and simulated curb service", time: start))
         }
         return events.sorted {
-            if $0.severity.rank == $1.severity.rank { return $0.id.rawValue < $1.id.rawValue }
+            if $0.severity.rank == $1.severity.rank { return $0.id < $1.id }
             return $0.severity.rank > $1.severity.rank
         }
     }
@@ -255,7 +285,7 @@ public enum Intelligence {
         }
         let score = emergencyPenalty * 0.8 + delay / Double(max(1, cohort)) * 1.8
             + queue * 13 + spill * 7 + risk / 25 + pickup / 8 + (1 - rate) * 240
-            + Double(city.network.nodes.count * (city.network.nodes.count - 1) - routes) * 2
+            + Double(city.network.possiblePairs - routes) * 2
         return TrialOutcome(name: name, strategy: plan, score: score, eligible: rejection == nil, reason: rejection,
             completed: completed, departures: cohort, completionRate: rate, active: cohort - completed,
             delaySeconds: delay, queue: queue, spillback: spill, risk: risk, accessibleRoutes: routes,

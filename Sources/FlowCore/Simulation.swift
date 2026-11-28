@@ -229,6 +229,8 @@ public struct City: Sendable {
     public private(set) var dispatch: Dispatch?
     public private(set) var pickups: [Pickup] = []
     public private(set) var schoolStart: Int?
+    public private(set) var pickupSite = RoadNetwork.school
+    public var pickupAnnex: Int { pickupSite == RoadNetwork.school ? RoadNetwork.pickupAnnex : pickupSite + 1 }
     public private(set) var rainStart: Int?
     public private(set) var manualClosures: Set<Int> = []
     public private(set) var obstruction: Int?
@@ -254,7 +256,7 @@ public struct City: Sendable {
         }
         if warm {
             seedTraffic()
-            for _ in 0..<75 { step() }
+            for _ in 0..<(network.isMetro ? 35 : 75) { step() }
             time = 0
             for index in vehicles.indices {
                 let vehicle = vehicles[index]
@@ -278,11 +280,24 @@ public struct City: Sendable {
     private mutating func seedTraffic() {
         for road in network.roads {
             let central = [5,6,9,10,13,14].contains(road.to)
-            let count = min(edges[road.id].capacity - 1, central ? 11 : 5)
+            let count: Int
+            if network.isMetro {
+                let nearAnchor = network.demandOrigins.contains(road.to)
+                guard road.length > 28, road.id.isMultiple(of: 17) || (nearAnchor && road.level <= 2) else { continue }
+                count = min(edges[road.id].capacity - 1, nearAnchor ? 6 : 2)
+            } else {
+                count = min(edges[road.id].capacity - 1, central ? 11 : 5)
+            }
             for i in 0..<count {
-                let destination = (road.to + 2 + rng.index(network.nodes.count - 2)) % network.nodes.count
+                let destination: Int
+                if network.isMetro {
+                    let options = network.backgroundDestinations[road.to]
+                    destination = options[rng.index(options.count)]
+                } else {
+                    destination = (road.to + 2 + rng.index(network.nodes.count - 2)) % network.nodes.count
+                }
                 let draw = rng.next()
-                let kind: VehicleKind = draw < 0.34 ? .motorcycle : (draw > 0.95 && road.classes.contains(.bus) ? .bus : .car)
+                let kind: VehicleKind = draw < 0.34 && road.classes.contains(.motorcycle) ? .motorcycle : (draw > 0.95 && road.classes.contains(.bus) ? .bus : .car)
                 guard let path = route(from: road.to, to: destination, kind: kind) else { continue }
                 let v = Vehicle(id: nextID, kind: kind, origin: road.from, destination: destination,
                     route: [road.id] + path, progress: road.length * (Double(i) + 0.3) / Double(count),
@@ -301,7 +316,11 @@ public struct City: Sendable {
         let velocity = max(1.6, state.speed * kind.speedFactor)
         let signal = network.nodes[road.to].signal
         let priorityWeight = priority && kind == .ambulance ? 0.30 : 1.0
-        let downstream = network.outgoing[road.to].map { edges[$0].saturation }.min() ?? 0
+        var downstream = 1.0
+        for candidate in network.outgoing[road.to] where !edges[candidate].closed {
+            downstream = min(downstream, edges[candidate].saturation)
+            if downstream == 0 { break }
+        }
         let queueCost = Double(state.queue) * (priorityWeight < 1 ? 1.25 : 2.8)
         let variation = strategy.distribute && kind != .ambulance ? Double((id * 11 + variant * 7) % 13) * 0.9 : 0
         return road.length / velocity + queueCost + (signal ? parameters.cycle * 0.23 * priorityWeight : 0)
@@ -313,19 +332,23 @@ public struct City: Sendable {
         if from == to { return [] }
         var costs = Array(repeating: Double.infinity, count: network.nodes.count)
         var parents = Array(repeating: -1, count: network.nodes.count)
-        var visited = Array(repeating: false, count: network.nodes.count)
+        let destination = network.nodes[to].point
+        let maxVelocity = 34.0
+        var frontier = RouteFrontier()
         costs[from] = 0
-        for _ in network.nodes.indices {
-            var best = -1
-            for node in network.nodes.indices where !visited[node] && costs[node].isFinite {
-                if best < 0 || costs[node] < costs[best] { best = node }
-            }
-            if best < 0 || best == to { break }
-            visited[best] = true
-            for edge in network.outgoing[best] {
+        frontier.push(.init(node: from, cost: 0, estimate: 0))
+        while let entry = frontier.pop() {
+            guard entry.cost == costs[entry.node] else { continue }
+            if entry.node == to { break }
+            for edge in network.outgoing[entry.node] {
                 let next = network.roads[edge].to
-                let cost = costs[best] + travelCost(edge, kind: kind, priority: priority, variant: variant)
-                if cost < costs[next] { costs[next] = cost; parents[next] = edge }
+                let cost = entry.cost + travelCost(edge, kind: kind, priority: priority, variant: variant)
+                if cost < costs[next] {
+                    costs[next] = cost
+                    parents[next] = edge
+                    let optimistic = network.isMetro ? network.nodes[next].point.distance(to: destination) / maxVelocity : 0
+                    frontier.push(.init(node: next, cost: cost, estimate: cost + optimistic))
+                }
             }
         }
         guard parents[to] >= 0 else { return nil }
@@ -397,14 +420,16 @@ public struct City: Sendable {
         refreshMetrics()
     }
 
-    public mutating func triggerSchool(secondWave: Bool = false) {
-        guard schoolStart == nil else { return }
+    public mutating func triggerSchool(site: Int = RoadNetwork.school, secondWave: Bool = false) {
+        guard schoolStart == nil, network.pickupSites.contains(site) else { return }
+        pickupSite = site
         schoolStart = time
-        let origins = [0, 2, 4, 5, 7, 11, 12, 13, 14, 15, 17, 19]
+        let origins = site == RoadNetwork.school ? [0, 2, 4, 5, 7, 11, 12, 13, 14, 15, 17, 19]
+            : network.backgroundDestinations[site]
         pickups = (0..<Int(parameters.schoolSize)).map { index in
             let window = (index * 7 + 3) % 6
             let offset = secondWave && index >= Int(parameters.schoolSize) / 2 ? 490 : 0
-            let nearSchool = secondWave && offset == 0 && !index.isMultiple(of: 5)
+            let nearSchool = secondWave && site == RoadNetwork.school && offset == 0 && !index.isMultiple(of: 5)
             let origin = nearSchool ? [9, 11, 14][index % 3] : origins[(index * 7 + index / 11) % origins.count]
             let departure = nearSchool ? time + 6 + index * 37 % 100
                                        : time + offset + 24 + index * 37 % (offset == 0 ? 170 : 110)
@@ -436,12 +461,24 @@ public struct City: Sendable {
         pending.append(v)
     }
 
+    private var originsNearPickup: Int {
+        network.backgroundDestinations[pickupSite].first { $0 != pickupAnnex } ?? 7
+    }
+
     private mutating func generate() {
-        departureCredit += 0.94 * parameters.demand * Double(Self.stepSeconds)
+        departureCredit += (network.isMetro ? 3.5 : 0.94) * parameters.demand * Double(Self.stepSeconds)
         while departureCredit >= 1 {
             departureCredit -= 1
-            let from = rng.index(network.nodes.count)
-            let to = (from + 1 + rng.index(network.nodes.count - 1)) % network.nodes.count
+            let from: Int
+            let to: Int
+            if network.isMetro {
+                from = network.demandOrigins[rng.index(network.demandOrigins.count)]
+                let nearby = network.backgroundDestinations[from]
+                to = nearby[rng.index(nearby.count)]
+            } else {
+                from = rng.index(network.nodes.count)
+                to = (from + 1 + rng.index(network.nodes.count - 1)) % network.nodes.count
+            }
             let draw = rng.next()
             enqueue(kind: draw < parameters.motorcycles ? .motorcycle : (draw > 0.94 ? .bus : .car), from: from, to: to)
         }
@@ -449,8 +486,8 @@ public struct City: Sendable {
             let due = strategy.stagger ? pickup.staggered : pickup.baseline
             guard due <= time else { continue }
             releasedPickups.insert(pickup.id)
-            let destination = strategy.dispersePickup && pickup.id.isMultiple(of: 3) ? RoadNetwork.pickupAnnex : RoadNetwork.school
-            let from = pickup.origin == destination ? 7 : pickup.origin
+            let destination = strategy.dispersePickup && pickup.id.isMultiple(of: 3) ? pickupAnnex : pickupSite
+            let from = pickup.origin == destination ? (network.isMetro ? originsNearPickup : 7) : pickup.origin
             enqueue(kind: .car, from: from, to: destination, school: true)
         }
     }
@@ -471,8 +508,9 @@ public struct City: Sendable {
             edges[id].admissionLimit = max(3, Int(Double(Self.nominalCapacity(road)) * parameters.capacity * reduction))
             edges[id].capacity = max(edges[id].occupancy, edges[id].admissionLimit)
             let load = min(1.25, edges[id].saturation)
-            let cap = strategy.calm && [6, 9, 14, 10].contains(road.to) ? min(road.speed, 8.5) : road.speed
-            let factor = (1 - 0.76 * pow(load / 1.25, 1.72)) * (1 - 0.52 * edges[id].flood)
+            let cap = strategy.calm && appliesCalming(to: road) ? min(road.speed, 8.5) : road.speed
+            let occupancyFactor = load == 0 ? 1 : 1 - 0.76 * pow(load / 1.25, 1.72)
+            let factor = occupancyFactor * (1 - 0.52 * edges[id].flood)
             edges[id].speed = edges[id].closed ? 2.4 : max(1.8, cap * factor * (edges[id].obstructed ? 0.7 : 1))
         }
         if accessChanged {
@@ -515,7 +553,7 @@ public struct City: Sendable {
                     demand[network.roads[id].phase] += edges[id].queue * 3 + edges[id].occupancy
                 }
                 let bias = strategy.adaptive ? (demand[0] - demand[1]) / 4 : 0
-                let calmBias = strategy.calm && [6, 9, 10, 14].contains(node.id) ? -3 : 0
+                let calmBias = strategy.calm && (network.isMetro ? demand.max() ?? 0 >= 3 : [6, 9, 10, 14].contains(node.id)) ? -3 : 0
                 split = min(cycle - Signal.minimumGreen, max(Signal.minimumGreen, split + bias + calmBias))
             }
             let normal = (time + offset) % cycle < split ? 0 : 1
@@ -586,7 +624,7 @@ public struct City: Sendable {
                     && (!network.nodes[receivingNode].signal || signals[receivingNode].phase == road.phase)
                 var moved = false
                 if v.progress >= road.length - 0.01 {
-                    let schoolIndex = receivingNode == RoadNetwork.school ? 0 : 1
+                    let schoolIndex = receivingNode == pickupSite ? 0 : 1
                     if receivingNode == v.destination && canCross
                         && (!v.school || time >= schoolNextService[schoolIndex]) {
                         done.insert(index)
@@ -687,37 +725,55 @@ public struct City: Sendable {
         pending = waiting
     }
 
+    private func appliesCalming(to road: Road) -> Bool {
+        if !network.isMetro { return [6, 9, 14, 10].contains(road.to) }
+        return network.nodes[road.to].signal && (edges[road.id].risk.score >= 22 || edges[road.id].queue >= 3)
+    }
+
     private mutating func updateRisk() {
+        let visibility = max(1 - parameters.visibility, parameters.rain * 0.54)
         for road in network.roads {
             let id = road.id
             let state = edges[id]
-            let cross = network.incoming[road.to].filter { network.roads[$0].phase != road.phase }
-                .reduce(0) { $0 + edges[$1].queue }
-            let calm = strategy.calm && [6, 9, 10, 14].contains(road.to)
+            if network.isMetro, state.occupancy == 0 {
+                edges[id].risk = RiskFactors(visibility: visibility, flood: state.flood)
+                continue
+            }
+            var cross = 0
+            for approach in network.incoming[road.to] where network.roads[approach].phase != road.phase {
+                cross += edges[approach].queue
+            }
+            let calm = strategy.calm && appliesCalming(to: road)
             let mix = state.occupancy > state.motorcycles && state.motorcycles > 0 ? 1.0 : 0.0
             edges[id].risk = RiskFactors(
                 motorcycles: min(1, Double(state.motorcycles) / 9),
                 speedMix: min(1, (road.speed - state.speed * 0.55) / 11) * mix * (calm ? 0.53 : 1),
                 conflict: min(1, Double(state.queue + cross) / 19) * (calm ? 0.54 : 1),
                 braking: min(1, Double(state.braking) / 6),
-                visibility: max(1 - parameters.visibility, parameters.rain * 0.54),
+                visibility: visibility,
                 flood: state.flood, merges: min(1, Double(state.motorcycleMerges) / 2)
             )
         }
     }
 
     public func reachablePairs() -> Int {
+        if network.isMetro && edges.allSatisfy({ !$0.closed }) { return network.possiblePairs }
+        let anchors = network.isMetro ? network.connectivityAnchors : Array(network.nodes.indices)
         var total = 0
-        for origin in network.nodes.indices {
-            var visited: Set<Int> = [origin]
+        var visited = Array(repeating: -1, count: network.nodes.count)
+        for origin in anchors {
+            visited[origin] = origin
             var frontier = [origin]
             while let node = frontier.popLast() {
                 for id in network.outgoing[node] where !edges[id].closed {
                     let next = network.roads[id].to
-                    if visited.insert(next).inserted { frontier.append(next) }
+                    if visited[next] != origin {
+                        visited[next] = origin
+                        frontier.append(next)
+                    }
                 }
             }
-            total += visited.count - 1
+            total += anchors.reduce(-1) { $0 + (visited[$1] == origin ? 1 : 0) }
         }
         return total
     }
@@ -729,9 +785,9 @@ public struct City: Sendable {
         metrics.meanQueue = observedTime > 0 ? queueIntegral / observedTime : 0
         metrics.riskExposure = riskIntegral / 60
         metrics.accessibleRoads = edges.filter { !$0.closed }.count
-        if time.isMultiple(of: 30) || metrics.accessibleRoutes == 0 { metrics.accessibleRoutes = reachablePairs() }
-        metrics.schoolQueued = network.incoming[RoadNetwork.school].reduce(0) { $0 + edges[$1].queue }
-            + network.incoming[RoadNetwork.pickupAnnex].reduce(0) { $0 + edges[$1].queue }
+        if time == 0 { metrics.accessibleRoutes = reachablePairs() }
+        metrics.schoolQueued = network.incoming[pickupSite].reduce(0) { $0 + edges[$1].queue }
+            + network.incoming[pickupAnnex].reduce(0) { $0 + edges[$1].queue }
             + pending.filter(\.school).count
         metrics.spillbacks = edges.filter { $0.queue >= max(3, Int(Double($0.capacity) * 0.65)) }.count
         metrics.throughput = recentCompletions.count

@@ -4,18 +4,11 @@ set -euo pipefail
 project_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$project_dir"
 
-mkdir -p .build/module-cache
-export CLANG_MODULE_CACHE_PATH="$project_dir/.build/module-cache"
-export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
-
-swift build --build-system native --manifest-cache local --disable-sandbox -c release
-binary_dir="$(swift build --build-system native --manifest-cache local --disable-sandbox -c release --show-bin-path)"
-app="$project_dir/.build/FLOW.app"
-mkdir -p "$app/Contents/MacOS"
-install -m 755 "$binary_dir/FLOW" "$app/Contents/MacOS/FLOW"
-install -m 644 "$project_dir/scripts/Info.plist" "$app/Contents/Info.plist"
-if [[ $# -gt 0 ]]; then
-    open -n "$app" --args "$@"
-else
-    open "$app"
+if ! command -v node >/dev/null 2>&1; then
+    printf '%s\n' "Install Node.js 22 LTS or newer before running FLOW."
+    exit 1
 fi
+if [ ! -f node_modules/maplibre-gl/dist/maplibre-gl.js ]; then
+    npm ci
+fi
+exec npm start -- --open "$@"

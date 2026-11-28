@@ -15,6 +15,15 @@ struct Projection: Animatable {
         set { lat = newValue.first.first; lon = newValue.first.second; width = newValue.second.first; heading = newValue.second.second }
     }
 
+    func geo(_ point: CGPoint) -> Geo {
+        let scale = width / max(1, size.width)
+        let dx = point.x - size.width / 2
+        let dy = size.height / 2 - point.y
+        let angle = heading * .pi / 180
+        return Geo(lat + (dy * cos(angle) - dx * sin(angle)) * scale / 111_195,
+                   lon + (dx * cos(angle) + dy * sin(angle)) * scale / 108_000)
+    }
+
     func point(_ geo: Geo) -> CGPoint {
         let scale = size.width / max(1, width)
         let east = (geo.lon - lon) * 108_000 * scale
@@ -49,12 +58,24 @@ struct VectorMap: View {
                 }.onEnded { _ in panBase = nil })
                 .simultaneousGesture(MagnifyGesture().onChanged { value in
                     if zoomBase == nil { zoomBase = camera.width }
-                    store.camera.width = min(25_000, max(700, (zoomBase ?? camera.width) / value.magnification))
+                    store.camera.width = min(115_000, max(700, (zoomBase ?? camera.width) / value.magnification))
                 }.onEnded { _ in zoomBase = nil })
                 .onSpatialTap { point in
-                    if let id = MapGraphics.nearest(to: point, city: store.city, project: p.point) { store.selectRoad(id) }
+                    if store.layers.contains(.cameras),
+                       let camera = StreetCamera.all.first(where: { camera in
+                           camera.point.map { p.point($0).distance(to: point) < 13 } ?? false
+                       }) {
+                        store.showCamera(camera)
+                    } else if let event = store.eventPins.first(where: { p.point($0.point).distance(to: point) < 11 }) {
+                        store.focus(event)
+                    } else {
+                        let span = max(0.002, camera.width / 100_000 * 40 / max(1, geometry.size.width))
+                        if let id = MapGraphics.nearest(to: point, near: p.geo(point), span: span, city: store.city, project: p.point) {
+                            store.selectRoad(id)
+                        }
+                    }
                 }
-                .accessibilityLabel("Interactive Bangkok corridor schematic")
+                .accessibilityLabel("Interactive offline Bangkok road map")
         }
     }
 }
@@ -102,20 +123,36 @@ struct MapGraphics {
         [Geo(13.7567,100.5334),Geo(13.7542,100.5438),Geo(13.7522,100.5560),Geo(13.7491,100.5700),Geo(13.7484,100.5814)]
     ]
 
-    static func nearest(to tap: CGPoint, city: City, project: (Geo) -> CGPoint) -> Int? {
-        var best: (id: Int, distance: CGFloat) = (0, 16)
-        for road in city.network.roads {
-            let a = project(road.position(0, leftOffset: 7))
-            let b = project(road.position(road.length, leftOffset: 7))
-            let dx = b.x - a.x
-            let dy = b.y - a.y
-            let length2 = dx * dx + dy * dy
-            guard length2 > 0 else { continue }
-            let t = max(0, min(1, ((tap.x - a.x) * dx + (tap.y - a.y) * dy) / length2))
-            let distance = hypot(tap.x - a.x - dx * t, tap.y - a.y - dy * t)
-            if distance < best.distance { best = (road.id, distance) }
+    static func nearest(to tap: CGPoint, near geo: Geo, span: Double, city: City, project: (Geo) -> CGPoint) -> Int? {
+        var best: (id: Int, distance: CGFloat) = (0, 14)
+        let candidates = city.network.roadIDs(near: geo, latitudeSpan: span, longitudeSpan: span)
+        for id in candidates {
+            let road = city.network.roads[id]
+            let points = city.network.isMetro ? road.geometry
+                : [road.position(0, leftOffset: 7), road.position(road.length, leftOffset: 7)]
+            var a = project(points[0])
+            for coord in points.dropFirst() {
+                let b = project(coord)
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let length2 = dx * dx + dy * dy
+                if length2 > 0 {
+                    let t = max(0, min(1, ((tap.x - a.x) * dx + (tap.y - a.y) * dy) / length2))
+                    let distance = hypot(tap.x - a.x - dx * t, tap.y - a.y - dy * t)
+                    if distance < best.distance { best = (id, distance) }
+                }
+                a = b
+            }
         }
-        return best.distance < 16 ? best.id : nil
+        return best.distance < 14 ? best.id : nil
+    }
+
+    static func showsRoad(_ road: Road, state: EdgeState, detail: Bool, metro: Bool) -> Bool {
+        !metro || detail || road.level == 1 || state.closed || state.queue >= 3 || state.saturation >= 0.39
+    }
+
+    static func geometry(_ road: Road, metro: Bool) -> [Geo] {
+        metro ? road.geometry : [road.position(0, leftOffset: 10), road.position(road.length, leftOffset: 10)]
     }
 
     static func roadColor(_ state: EdgeState) -> Color {
@@ -125,13 +162,19 @@ struct MapGraphics {
         return Theme.mint
     }
 
-    static func polygon(level: Double) -> [Geo] {
+    static func floodPolygons(in city: City) -> [[Geo]] {
+        guard city.floodLevel > 0 else { return [] }
+        let zones = city.network.isMetro ? RoadNetwork.districts : [RoadNetwork.districts[0]]
         let shape = [(1.00, 0.06), (0.73, 0.59), (0.30, 0.88), (-0.32, 0.77), (-0.93, 0.49),
                      (-1.03, -0.13), (-0.66, -0.68), (-0.20, -0.64), (0.27, -0.94), (0.72, -0.49)]
-        return shape.map { x, y in
-            Geo(RoadNetwork.floodCenter.lat + y * 0.0068 * level, RoadNetwork.floodCenter.lon + x * 0.009 * level)
+        return zones.map { zone in
+            let size = max(0.18, city.floodLevel) * (city.network.isMetro ? zone.floodRadius : 880)
+            return shape.map { x, y in
+                Geo(zone.point.lat + y * size / 111_195, zone.point.lon + x * size / 108_000)
+            }
         }
     }
+
 }
 
 private struct VectorDrawing: View, @preconcurrency Animatable {
@@ -143,13 +186,16 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !store.playback || store.evaluating)) { timeline in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !store.playback || store.evaluating || projection.width >= 12_000)) { timeline in
             Canvas { context, size in
                 let project = projection.point
                 let width = projection.width
                 let scale = size.width / width
                 let city = store.city
                 let layers = store.layers
+                let span = width / 108_000 * max(1.2, size.height / max(1, size.width)) * 1.25
+                let ids = city.network.roadIDs(near: Geo(projection.lat, projection.lon), latitudeSpan: span, longitudeSpan: span)
+                let detail = width < 15_000
                 func path(_ coordinates: [Geo], close: Bool = false) -> Path {
                     var path = Path()
                     path.addLines(coordinates.map(project))
@@ -205,35 +251,40 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
                         label(thai, at: CGPoint(x: p.x, y: p.y + 13), color: Color(hex: 0x526B80), size: 9)
                     }
                 }
-                if width > 12_000 {
-                    label("BANGKOK", at: project(Geo(13.755, 100.511)), color: Color(hex: 0x91A8BB), size: 14, weight: .bold)
-                }
-                if layers.contains(.flood), city.floodLevel > 0 {
-                    let flood = MapGraphics.polygon(level: max(0.18, city.floodLevel))
-                    let zone = path(flood, close: true)
-                    context.fill(zone, with: .color(Theme.blue.opacity(0.18)))
-                    context.stroke(zone, with: .color(Theme.blue.opacity(0.86)), style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
-                    let inner = path(MapGraphics.polygon(level: max(0.10, city.floodLevel * 0.65)), close: true)
-                    context.fill(inner, with: .color(Theme.blue.opacity(0.12)))
-                    context.stroke(inner, with: .color(Theme.blue.opacity(0.45)), lineWidth: 1)
-                }
-
-                for road in city.network.roads where road.id.isMultiple(of: 2) {
-                    stroke(road.geometry, Color(hex: 0x2B4050), width > 10_000 ? 5 : 9)
-                    stroke(road.geometry, Color(hex: 0x101B23), width > 10_000 ? 3.6 : 7)
-                }
-                if layers.contains(.traffic) {
-                    for road in city.network.roads {
-                        let state = city.edges[road.id]
-                        let shifted = [road.position(0, leftOffset: width > 10_000 ? 10 : 12), road.position(road.length, leftOffset: width > 10_000 ? 10 : 12)]
-                        let color = MapGraphics.roadColor(state)
-                        if state.closed || state.queue >= 8 { stroke(shifted, color.opacity(0.18), 7) }
-                        stroke(shifted, color.opacity(state.saturation > 0.27 || state.closed ? 0.90 : 0.58),
-                            width > 10_000 ? 1.3 : 1.75, dash: state.closed ? [3, 4] : [])
+                if width > 12_000 && city.network.isMetro {
+                    for area in RoadNetwork.districts {
+                        let p = project(area.point)
+                        label(area.name.uppercased(), at: CGPoint(x: p.x + 6, y: p.y - 15),
+                              color: Color(hex: 0x8DA5B8), size: 9, weight: .semibold)
                     }
                 }
+                if layers.contains(.flood) {
+                    for flood in MapGraphics.floodPolygons(in: city) {
+                        let zone = path(flood, close: true)
+                        context.fill(zone, with: .color(Theme.blue.opacity(0.19)))
+                        context.stroke(zone, with: .color(Theme.blue.opacity(0.82)), style: StrokeStyle(lineWidth: 1.1, dash: [5, 3]))
+                    }
+                }
+
+                for id in ids {
+                    let road = city.network.roads[id]
+                    let state = city.edges[id]
+                    guard MapGraphics.showsRoad(road, state: state, detail: detail, metro: city.network.isMetro) else { continue }
+                    if !layers.contains(.traffic) {
+                        stroke(road.geometry, Color(hex: 0x324855), detail ? 1.4 : 0.45)
+                        continue
+                    }
+                    let shifted = MapGraphics.geometry(road, metro: city.network.isMetro)
+                    let color = MapGraphics.roadColor(state)
+                    let packed = state.closed || state.queue >= 8
+                    if packed { stroke(shifted, color.opacity(0.18), detail ? 6 : 3.5) }
+                    let opacity = detail ? (state.saturation > 0.27 || state.closed ? 0.9 : 0.57)
+                        : (state.saturation > 0.27 || state.closed ? 0.78 : 0.26)
+                    stroke(shifted, color.opacity(opacity), detail ? 1.4 : 0.65, dash: state.closed ? [3, 3] : [])
+                }
                 if layers.contains(.risk), width < 10_500 {
-                    for road in city.network.roads where city.edges[road.id].risk.score >= 28 {
+                    for id in ids where city.edges[id].risk.score >= 28 {
+                        let road = city.network.roads[id]
                         let point = project(road.position(road.length * 0.84, leftOffset: 14))
                         let risk = city.edges[road.id].risk.score
                         dot(point, min(18, 5 + risk / 5), Theme.orange.opacity(0.10), border: Theme.orange.opacity(0.32))
@@ -248,8 +299,8 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
                     }
                     for id in current {
                         let road = city.network.roads[id]
-                        let start = vehicle?.edge == id ? road.position(vehicle!.progress) : road.geometry[0]
-                        let points = [start, road.geometry.last!]
+                        let points = road.geometry(startingAt: vehicle?.edge == id ? (vehicle?.progress ?? 0) : 0)
+                        guard points.count > 1 else { continue }
                         stroke(points, Theme.cyan.opacity(0.16), 11)
                         stroke(points, city.edges[id].closed ? Theme.red : Theme.cyan, 3.3, dash: city.edges[id].closed ? [4, 4] : [])
                     }
@@ -265,8 +316,10 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
                     stroke(road.geometry, Theme.text, 2.7)
                 }
                 if layers.contains(.signals), width < 11_500 {
-                    for node in city.network.nodes where node.signal {
-                        let state = city.signals[node.id]
+                    let nodes = Set(ids.map { city.network.roads[$0].to }).sorted()
+                    for id in nodes where city.network.nodes[id].signal {
+                        let node = city.network.nodes[id]
+                        let state = city.signals[id]
                         let point = project(node.point)
                         let color = state.priority ? Theme.cyan : state.phase < 0 ? Theme.red : state.phase == 0 ? Theme.mint : Theme.amber
                         if state.priority { dot(point, 10, Theme.cyan.opacity(0.15), border: Theme.cyan.opacity(0.5)) }
@@ -299,9 +352,9 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
                     }
                 }
                 if layers.contains(.sites), width < 11_500 {
-                    for id in RoadNetwork.hospitals + [RoadNetwork.school] + (city.strategy.dispersePickup ? [RoadNetwork.pickupAnnex] : []) {
+                    for id in city.network.hospitalStops + city.network.pickupSites + (city.strategy.dispersePickup ? [city.pickupAnnex] : []) {
                         let node = city.network.nodes[id]
-                        let hospital = RoadNetwork.hospitals.contains(id)
+                        let hospital = city.network.hospitalStops.contains(id)
                         let color = hospital ? Theme.cyan : Theme.violet
                         let p = project(node.point)
                         dot(p, 9, Color(hex: 0x11212C), border: color.opacity(0.75))
@@ -309,7 +362,26 @@ private struct VectorDrawing: View, @preconcurrency Animatable {
                         label(node.name, at: CGPoint(x: p.x + 13, y: p.y - 0.5), color: color, size: 9, weight: .bold, anchor: .leading)
                     }
                 }
+                for event in store.eventPins {
+                    let p = project(event.point)
+                    dot(p, 8, Theme.background, border: event.topic.color)
+                    context.draw(Text(Image(systemName: event.topic.icon)).font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(event.topic.color), at: p)
+                }
+                if layers.contains(.cameras) {
+                    for camera in StreetCamera.all {
+                        guard let point = camera.point else { continue }
+                        let p = project(point)
+                        dot(p, 9, Theme.background, border: Theme.cyan)
+                        context.draw(Text(Image(systemName: "video.fill")).font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Theme.cyan), at: p)
+                    }
+                }
             }
         }
     }
+}
+
+private extension CGPoint {
+    func distance(to other: CGPoint) -> CGFloat { hypot(x - other.x, y - other.y) }
 }

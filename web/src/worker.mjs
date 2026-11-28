@@ -1,0 +1,152 @@
+import { createNetwork, Simulation, compareStrategies } from './simulation.mjs';
+
+let graph;
+let city;
+let playing = true;
+let speed = 5;
+let context = {};
+let demo = null;
+let credit = 0;
+let lastTime = performance.now();
+let lastPublish = 0;
+
+const acts = [
+  { t: 0, name: 'Metro overview', place: null },
+  { t: 124, name: 'School pickup', place: 10 },
+  { t: 248, name: 'Flooding across Bangkok', place: null },
+  { t: 372, name: 'Motorcycle risk', place: 14 },
+  { t: 496, name: 'Ambulance dispatched', place: 14 },
+  { t: 552, name: 'Evaluate interventions', place: null },
+  { t: 1012, name: 'Measured results', place: null },
+];
+
+function publish() {
+  if (!city) return;
+  self.postMessage({
+    type: 'state', ...city.snapshot(context), playing, speed,
+    demo: demo && { ...demo, ...acts[demo.act] },
+  });
+  lastPublish = performance.now();
+}
+
+function reset() {
+  city = new Simulation(graph);
+  demo = null;
+  credit = 0;
+  playing = true;
+  speed = 5;
+}
+
+function beginDemo() {
+  reset();
+  speed = 10;
+  demo = { act: 0, pauseAt: null, result: null };
+  self.postMessage({ type: 'act', act: demo.act, ...acts[demo.act] });
+}
+
+function step() {
+  city.step();
+  if (!demo || demo.act >= acts.length - 1) return;
+  const next = acts[demo.act + 1];
+  if (city.time < next.t) return;
+  demo.act++;
+  if (demo.act === 1) city.triggerSchool(10, true);
+  if (demo.act === 2) city.setRain(0.92);
+  if (demo.act === 3) {
+    city.parameters.visibility = 0.43;
+    city.obstruction = graph.incoming[14].find(id => graph.roads[id].rank <= 2) ?? graph.incoming[14][0];
+  }
+  if (demo.act === 4) city.sendAmbulance(14, 17);
+  if (demo.act === 5) demo.pauseAt = performance.now();
+  if (demo.act === 6) {
+    playing = false;
+    if (demo.result) self.postMessage({ type: 'show-results', comparison: demo.result });
+  }
+  self.postMessage({ type: 'act', act: demo.act, ...next });
+}
+
+function trial() {
+  self.postMessage({ type: 'evaluating' });
+  const start = performance.now();
+  const comparison = compareStrategies(city);
+  comparison.wallSeconds = (performance.now() - start) / 1000;
+  if (demo?.pauseAt !== null && demo?.act === 5) {
+    demo.pauseAt = null;
+    demo.result = comparison;
+    city.apply(comparison.best.strategy);
+  }
+  self.postMessage({ type: 'trials', comparison, open: !demo });
+}
+
+self.onmessage = ({ data }) => {
+  try {
+    if (data.type === 'load') {
+      graph = createNetwork(data.earth);
+      reset();
+    }
+    if (!city) return;
+    switch (data.type) {
+      case 'play':
+        if (demo?.act === acts.length - 1) demo = null;
+        playing = !playing;
+        break;
+      case 'speed': speed = [1, 5, 10, 30].includes(data.speed) ? data.speed : speed; break;
+      case 'reset': reset(); break;
+      case 'demo': beginDemo(); break;
+      case 'manual': demo = null; speed = 5; playing = true; break;
+      case 'next':
+        if (demo?.pauseAt != null) trial();
+        else if (demo && demo.act < acts.length - 1) {
+          const before = demo.act;
+          while (demo.act === before) step();
+        }
+        break;
+      case 'context': context = data.context; break;
+      case 'close': city.toggleClosure(data.id); break;
+      case 'obstruction': city.obstruction = city.obstruction === data.id ? null : data.id; break;
+      case 'parameter':
+        if (data.name === 'rain') city.setRain(data.value);
+        else if (data.name in city.parameters) city.parameters[data.name] = data.value;
+        if (data.name === 'closure') city.refreshWater();
+        break;
+      case 'school':
+        if (!city.triggerSchool(data.site)) self.postMessage({ type: 'notice', text: 'A school pickup is already active. Reset to start another.' });
+        break;
+      case 'dispatch':
+        if (!city.sendAmbulance(data.from, data.to)) self.postMessage({ type: 'notice', text: 'Dispatch unavailable. Check the route or the active mission.' });
+        break;
+      case 'apply': city.apply(data.strategy); break;
+      case 'trials': trial(); break;
+      default: break;
+    }
+    publish();
+  } catch (error) {
+    self.postMessage({ type: 'error', message: error.message });
+  }
+};
+
+setInterval(() => {
+  const now = performance.now();
+  const elapsed = Math.min(0.6, (now - lastTime) / 1000);
+  lastTime = now;
+  if (!city || !playing) return;
+  try {
+    if (demo?.pauseAt != null) {
+      if (now - demo.pauseAt > 8000) {
+        trial();
+        publish();
+      }
+      return;
+    }
+    credit += elapsed * speed;
+    const previous = city.time;
+    while (credit >= 4 && playing && demo?.pauseAt == null) {
+      credit -= 4;
+      step();
+    }
+    if (previous !== city.time && now - lastPublish > 105) publish();
+  } catch (error) {
+    playing = false;
+    self.postMessage({ type: 'error', message: error.message });
+  }
+}, 100);

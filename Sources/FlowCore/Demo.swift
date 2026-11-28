@@ -39,7 +39,7 @@ public enum DemoAct: Int, CaseIterable, Sendable {
 
     public var narration: String {
         switch self {
-        case .afternoon: "Traffic moves through 62 directed links in the Asok corridor."
+        case .afternoon: "Traffic moves across Bangkok. The demo follows a sequence around Asok."
         case .pickup: "Synthetic pickup demand enters the same roads as afternoon traffic."
         case .rain: "Rising water reduces capacity. Closed links are removed from routing."
         case .safety: "Track conflict exposure as motorcycles share diverted approaches."
@@ -73,7 +73,7 @@ public struct DemoSequence: Sendable {
             city.setRain(0.94)
         case .safety:
             city.parameters.visibility = 0.43
-            city.setObstruction(36)
+            city.setObstruction(city.network.defaultObstruction)
         case .rescue:
             city.sendAmbulance(from: 4, to: RoadNetwork.hospitals[1])
         default: break

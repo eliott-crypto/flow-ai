@@ -12,7 +12,7 @@ struct IntelligencePanel: View {
                     Label(store.module == .overview ? "CITY INTELLIGENCE" : "CITY WORKSPACE", systemImage: "waveform.path")
                         .micro(Theme.cyan)
                     Spacer()
-                    if store.module != .lab && store.module != .sources {
+                    if store.module != .lab && store.module != .sources && store.module != .cameras {
                         StatusTag(title: "\(store.viewEvents.count) SIGNALS", color: Theme.blue)
                     }
                 }
@@ -31,10 +31,21 @@ struct IntelligencePanel: View {
                     case .safety: safety
                     case .flood: flood
                     case .schools: schools
+                    case .cameras: cameras
                     case .lab: lab
                     case .sources: sources
                     }
-                    if store.module != .lab && store.module != .sources {
+                    if store.module != .lab && store.module != .sources && store.module != .cameras {
+                        if store.city.network.isMetro {
+                            Picker("Area", selection: $store.selectedDistrict) {
+                                Text("All Bangkok areas").tag(Optional<Int>.none)
+                                ForEach(RoadNetwork.districts) { area in Text(area.name).tag(Optional(area.id)) }
+                            }
+                            .onChange(of: store.selectedDistrict) { _, area in
+                                store.updateFloodDetour()
+                                if let area { store.focus(RoadNetwork.districts[area].point, width: 11_500) }
+                            }
+                        }
                         SectionCaption(title: "PRIORITISED SIGNALS", trailing: "ICT")
                             .padding(.top, 3)
                         if store.viewEvents.isEmpty {
@@ -102,7 +113,7 @@ struct IntelligencePanel: View {
             Hairline()
             Button(store.city.obstruction != nil && !store.city.strategy.clearObstruction ? "Remove lane obstruction" : "Simulate lane obstruction") {
                 let obstructed = store.city.obstruction != nil && !store.city.strategy.clearObstruction
-                store.city.setObstruction(obstructed ? nil : store.selectedRoad ?? 36)
+                store.city.setObstruction(obstructed ? nil : store.selectedRoad ?? store.city.network.defaultObstruction)
                 store.markers[store.city.time] = obstructed ? "Obstruction removed" : "Lane obstruction"
                 store.refresh()
             }.buttonStyle(ConsoleButton(compact: true)).disabled(store.evaluating)
@@ -125,12 +136,12 @@ struct IntelligencePanel: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Simulated dispatch").font(.system(size: 13, weight: .semibold))
             Picker("Origin", selection: $store.dispatchOrigin) {
-                ForEach(RoadNetwork.dispatchPoints, id: \.self) { point in
+                ForEach(store.dispatchOrigins, id: \.self) { point in
                     Text(store.city.network.nodes[point].name).tag(point)
                 }
             }
             Picker("Hospital", selection: $store.dispatchDestination) {
-                ForEach(RoadNetwork.hospitals, id: \.self) { point in
+                ForEach(store.city.network.hospitalStops, id: \.self) { point in
                     Text(store.city.network.nodes[point].name).tag(point)
                 }
             }
@@ -179,7 +190,7 @@ struct IntelligencePanel: View {
             Hairline()
             dataRow("Model peak depth", "\(Int(store.city.floodDepth * 100)) cm", Theme.blue)
             dataRow("Open links", "\(store.city.metrics.accessibleRoads)/\(store.city.network.roads.count)")
-            dataRow("Reachable origin–destination pairs", "\(store.city.metrics.accessibleRoutes)")
+            dataRow("Reachable anchor pairs", "\(store.city.metrics.accessibleRoutes)")
             Text("The flood zone and depth are synthetic scenario inputs.")
                 .font(.system(size: 10)).foregroundStyle(Theme.muted)
         }.padding(12).panelSurface(Theme.background)
@@ -187,6 +198,13 @@ struct IntelligencePanel: View {
 
     private var schools: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if store.city.network.pickupSites.count > 1 {
+                Picker("School", selection: $store.schoolSite) {
+                    ForEach(store.city.network.pickupSites, id: \.self) { id in
+                        Text(store.city.network.nodes[id].name).tag(id)
+                    }
+                }.disabled(store.city.schoolStart != nil)
+            }
             slider("Pickup participants", value: parameters(\.schoolSize), in: 40...340) { "\(Int($0))" }
                 .disabled(store.city.schoolStart != nil)
             Button { store.triggerSchool() } label: { Label("Activate pickup surge", systemImage: "graduationcap") }
@@ -220,12 +238,12 @@ struct IntelligencePanel: View {
                 Toggle("Emergency priority", isOn: strategy(\.priority))
                 Toggle("Staggered school pickup", isOn: strategy(\.stagger))
                 Toggle("Adaptive signal timings", isOn: strategy(\.adaptive))
-                Button(store.city.manualClosures.contains(store.selectedRoad ?? 16) ? "Reopen selected or default link" : "Close selected or default link") {
-                    store.city.toggleClosure(store.selectedRoad ?? 16)
+                Button(store.city.manualClosures.contains(store.selectedRoad ?? store.city.network.defaultClosure) ? "Reopen selected or default link" : "Close selected or default link") {
+                    store.city.toggleClosure(store.selectedRoad ?? store.city.network.defaultClosure)
                     store.markers[store.city.time] = "Road access changed"
                     store.refresh()
                 }.buttonStyle(ConsoleButton(compact: true))
-                Text("Default closure: Phetchaburi Road eastbound. Select a directed link on the map to change the target.")
+                Text("Select a road anywhere on the map to change the closure target.")
                     .font(.system(size: 10)).foregroundStyle(Theme.muted)
             }.padding(12).panelSurface(Theme.background).disabled(store.evaluating)
             VStack(alignment: .leading, spacing: 9) {
@@ -246,14 +264,48 @@ struct IntelligencePanel: View {
         }
     }
 
+    private var cameras: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionCaption(title: "PUBLIC STREET CAMERAS")
+            ForEach(StreetCamera.all.filter { $0.point != nil }) { camera in
+                cameraRow(camera)
+            }
+            SectionCaption(title: "AGENCY CCTV VIEWERS")
+            ForEach(StreetCamera.all.filter { $0.point == nil }) { camera in
+                cameraRow(camera)
+            }
+        }
+    }
+
+    private func cameraRow(_ camera: StreetCamera) -> some View {
+        Button { store.showCamera(camera, center: true) } label: {
+            HStack(spacing: 9) {
+                Image(systemName: camera.point == nil ? "map" : "video.fill")
+                    .foregroundStyle(Theme.cyan).frame(width: 20)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(camera.name).font(.system(size: 12, weight: .semibold))
+                    Text(camera.area + " · " + (camera.videoID == nil ? "Provider viewer" : "Video player"))
+                        .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(Theme.muted)
+            }.padding(10).panelSurface(Theme.background)
+        }.buttonStyle(.plain).accessibilityIdentifier("feed-\(camera.id)")
+    }
+
     private var sources: some View {
         VStack(alignment: .leading, spacing: 10) {
             source("City simulation", category: "SIMULATED", color: Theme.mint,
-                   details: "Local deterministic engine · Asok · current \(store.clock) ICT. No private feeds.",
+                   details: "Local deterministic engine · Bangkok · current \(store.clock) ICT. No private feeds.",
                    link: nil)
-            source("Offline Bangkok schematic", category: "ESTIMATED", color: Theme.amber,
-                   details: "Bundled 28 Nov 2026 · illustrative links, parks and canals for central Bangkok.",
-                   link: nil)
+            source("OpenStreetMap roads", category: "MAP DATA", color: Theme.blue,
+                   details: store.city.network.isMetro
+                       ? "ODbL 1.0 · compiled from the Geofabrik Thailand extract · \(store.city.network.snapshot)"
+                       : "Road extract unavailable · Asok schematic in use.",
+                   link: "https://www.openstreetmap.org/copyright")
+            source("Public cameras", category: "PROVIDER", color: Theme.cyan,
+                   details: "Publisher-operated video players and public agency CCTV viewers. Provider availability and refresh times vary.",
+                   link: "https://www.highwaytraffic.go.th/DOHMobile/Modules/CCTV.aspx")
             source("Apple Maps", category: store.appleStatus == "Available" && store.basemap.isApple ? "LIVE" : (store.appleStatus == "Unavailable" ? "UNAVAILABLE" : "ON DEMAND"), color: Theme.blue,
                    details: "Geographic tiles and optional provider traffic. Traffic freshness is managed by Apple and numerical traffic data is unavailable.",
                    link: "https://developer.apple.com/documentation/mapkit")
@@ -339,13 +391,15 @@ struct RoadInspector: View {
                                   state.busDwell > 0 ? "Bus dwell" : nil].compactMap { $0 }.joined(separator: " · ")
                     Text(causes).font(.system(size: 10)).foregroundStyle(Theme.amber)
                 }
-                if store.module == .traffic || store.module == .lab {
-                    Button(store.city.manualClosures.contains(id) ? "Remove manual closure" : "Close directed link") {
-                        store.city.toggleClosure(id)
-                        store.markers[store.city.time] = "Road access changed"
-                        store.refresh()
-                    }.buttonStyle(ConsoleButton(compact: true)).disabled(store.evaluating)
-                }
+                Button(store.city.manualClosures.contains(id) ? "Remove manual closure" : "Close directed link") {
+                    store.city.toggleClosure(id)
+                    store.markers[store.city.time] = "Road access changed"
+                    store.refresh()
+                }.buttonStyle(ConsoleButton(compact: true)).disabled(store.evaluating)
+                Button("Use as ambulance origin") {
+                    store.dispatchOrigin = road.from
+                    store.select(.emergency)
+                }.buttonStyle(ConsoleButton(compact: true)).disabled(store.evaluating)
             }.padding(10).panelSurface(Theme.background)
         }
     }
@@ -359,10 +413,10 @@ struct EventTile: View {
         let open = store.expanded.contains(event.id)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
-                Image(systemName: event.id.icon).font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(event.id.color).frame(width: 22, height: 22)
-                    .background(event.id.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                Text(event.id.rawValue.uppercased()).micro(event.id.color, size: 9)
+                Image(systemName: event.topic.icon).font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(event.topic.color).frame(width: 22, height: 22)
+                    .background(event.topic.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                Text(event.topic.rawValue.uppercased()).micro(event.topic.color, size: 9)
                 Spacer()
                 StatusTag(title: event.severity.rawValue.uppercased(), color: event.severity.color, dot: false)
             }
@@ -381,7 +435,7 @@ struct EventTile: View {
                 Hairline()
                 Text(event.impact).font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 Text(event.quality).micro(Theme.subtle, size: 8).fixedSize(horizontal: false, vertical: true)
-                Button { store.intervention(event.id) } label: { Label(event.action, systemImage: "checkmark.circle") }
+                Button { store.intervention(event.topic) } label: { Label(event.action, systemImage: "checkmark.circle") }
                     .buttonStyle(ConsoleButton(compact: true)).disabled(store.evaluating || event.severity == .resolved)
             }
             Button {
@@ -394,7 +448,7 @@ struct EventTile: View {
         .padding(10)
         .panelSurface(Theme.background)
         .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 2).fill(event.id.color.opacity(store.selectedEvent == event.id ? 0.9 : 0.50))
+            RoundedRectangle(cornerRadius: 2).fill(event.topic.color.opacity(store.selectedEventID == event.id ? 0.9 : 0.50))
                 .frame(width: 2).padding(.vertical, 8)
         }
     }

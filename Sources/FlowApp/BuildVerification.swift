@@ -16,6 +16,10 @@ import SwiftUI
         let observedModules: [String]
         let comparison: Comparison
         let appleMapStatus: String
+        let roadGeometrySource: String
+        let cameraPlaybackStatus: String
+        let optimisationWallSeconds: Double
+        let reportedAreas: Int
     }
 
     static func run(_ store: ConsoleStore, output: URL) async {
@@ -23,7 +27,7 @@ import SwiftUI
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             store.playback = false
             let initial = store.city.metrics
-            guard store.basemap == .vector, initial.active >= 300 else { throw Failure.offlineStartup }
+            guard store.basemap == .vector, initial.active >= 300, store.city.network.isMetro else { throw Failure.offlineStartup }
             var mainWindow: NSWindow?
             for _ in 0..<60 {
                 mainWindow = NSApp.windows.first { $0.isVisible && ($0.contentView?.bounds.width ?? 0) >= 1000 }
@@ -45,10 +49,14 @@ import SwiftUI
             store.playback = false
             for _ in 0..<DemoAct.allCases.count where store.demo?.awaitingDecision == false { store.nextAct() }
             guard store.demo?.awaitingDecision == true else { throw Failure.decision }
-            let modules = store.events.map { $0.id.rawValue }.sorted()
+            let modules = Array(Set(store.events.map { $0.topic.rawValue })).sorted()
             guard Set(modules) == Set(Topic.allCases.map(\.rawValue)) else { throw Failure.missingEvents }
+            let areas = Set(store.events.compactMap(\.districtID)).count
+            guard areas >= 10 else { throw Failure.missingEvents }
+            let trialStart = Date()
             store.runTrials(apply: true)
-            for _ in 0..<180 where store.evaluating { try await Task.sleep(for: .milliseconds(50)) }
+            for _ in 0..<1800 where store.evaluating { try await Task.sleep(for: .milliseconds(50)) }
+            let evaluationSeconds = Date().timeIntervalSince(trialStart)
             store.playback = false
             guard let comparison = store.comparison else { throw Failure.decision }
             store.nextAct()
@@ -66,7 +74,7 @@ import SwiftUI
 
             store.sheet = nil
             store.select(.overview)
-            store.basemap = .standard
+            store.basemap = .satellite
             for _ in 0..<220 where store.appleStatus != "Available" && store.appleStatus != "Unavailable" {
                 try await Task.sleep(for: .milliseconds(50))
             }
@@ -76,8 +84,21 @@ import SwiftUI
             if store.appleStatus == "Available" {
                 try capture(content, to: output.appendingPathComponent("apple-maps.png"))
             }
+            let mapStatus = store.appleStatus
+            store.cityView()
+            store.select(.cameras)
+            try await Task.sleep(for: .milliseconds(270))
+            try capture(content, to: output.appendingPathComponent("camera-directory.png"))
+            if let camera = StreetCamera.all.first {
+                store.showCamera(camera)
+                for _ in 0..<170 where store.feedStatus != .playing && store.feedStatus != .unavailable {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            }
             let report = Report(windowTitle: mainWindow.title, initialMetrics: initial, finalMetrics: store.city.metrics,
-                                observedModules: modules, comparison: comparison, appleMapStatus: store.appleStatus)
+                                observedModules: modules, comparison: comparison, appleMapStatus: mapStatus,
+                                roadGeometrySource: store.city.network.snapshot, cameraPlaybackStatus: store.feedStatus.text,
+                                optimisationWallSeconds: evaluationSeconds, reportedAreas: areas)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(report).write(to: output.appendingPathComponent("report.json"), options: .atomic)

@@ -40,6 +40,23 @@ public struct Road: Identifiable, Sendable {
     public let floodExposure: Double
     public let hasBusStop: Bool
     public let classes: Set<VehicleKind>
+    public var level: Int = 1
+    public var sourceWay: Int? = nil
+
+    public func geometry(startingAt progress: Double) -> [Geo] {
+        guard progress > 0 else { return geometry }
+        var remaining = progress
+        for index in 0..<(geometry.count - 1) {
+            let a = geometry[index]
+            let b = geometry[index + 1]
+            let length = a.distance(to: b)
+            if remaining < length {
+                return [a.toward(b, fraction: remaining / length)] + geometry[(index + 1)...]
+            }
+            remaining -= length
+        }
+        return [geometry.last!]
+    }
 
     public func position(_ progress: Double, leftOffset: Double = 0) -> Geo {
         var remaining = max(0, min(length, progress))
@@ -61,6 +78,27 @@ public struct RoadNetwork: Sendable {
     public let roads: [Road]
     public let outgoing: [[Int]]
     public let incoming: [[Int]]
+    public var isMetro = false
+    public var snapshot = ""
+    public var roadDistricts: [Int] = []
+    var spatialIndex: RoadSpatialIndex? = nil
+    public var backgroundDestinations: [[Int]] = []
+    public var demandOrigins: [Int] = []
+    public var connectivityAnchors: [Int] = []
+    public var defaultClosure = 16
+    public var defaultObstruction = 36
+
+    public var hospitalStops: [Int] { isMetro ? Self.hospitals + [52, 53, 54, 55, 56] : Self.hospitals }
+    public var ambulanceOrigins: [Int] { isMetro ? Self.dispatchPoints + [20, 22, 25, 28, 30, 32, 34, 36, 39, 45, 46, 48] : Self.dispatchPoints }
+    public var pickupSites: [Int] { isMetro ? [Self.school, 61, 63, 65] : [Self.school] }
+    public var possiblePairs: Int {
+        let count = isMetro ? connectivityAnchors.count : nodes.count
+        return count * (count - 1)
+    }
+
+    public func district(for road: Int) -> MetroDistrict? {
+        isMetro && roadDistricts.indices.contains(road) ? Self.districts[roadDistricts[road]] : nil
+    }
 
     public static let bangkokCenter = Geo(13.7563, 100.5018)
     public static let corridorCenter = Geo(13.7427, 100.5584)

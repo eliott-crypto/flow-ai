@@ -1,0 +1,16 @@
+{
+  "name": "flow-bangkok",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node web/server.mjs",
+    "test": "node --test web/test/simulation.test.mjs"
+  },
+  "dependencies": {
+    "maplibre-gl": "5.24.1"
+  }
+}
