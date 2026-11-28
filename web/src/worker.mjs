@@ -1,3 +1,5 @@
+import { inspectAccessibility } from './analyst-tools.mjs';
+import { createMonitor } from './monitor.mjs';
 import { createNetwork, Simulation, compareStrategies } from './simulation.mjs';
 
 let graph;
@@ -9,6 +11,9 @@ let demo = null;
 let credit = 0;
 let lastTime = performance.now();
 let lastPublish = 0;
+let monitor = createMonitor();
+let events = [];
+let lastScan = -Infinity;
 
 const acts = [
   { t: 0, name: 'Metro overview', place: null },
@@ -22,15 +27,23 @@ const acts = [
 
 function publish() {
   if (!city) return;
+  const state = city.snapshot(context);
+  if (state.metrics.time - lastScan >= 12 || lastScan === -Infinity) {
+    events = monitor(!context.bounds ? state :
+      { ...state, reports: city.districts() });
+    lastScan = state.metrics.time;
+  }
   self.postMessage({
-    type: 'state', ...city.snapshot(context), playing, speed,
+    type: 'state', ...state, events, playing, speed,
     demo: demo && { ...demo, ...acts[demo.act] },
   });
   lastPublish = performance.now();
 }
 
-function reset() {
-  city = new Simulation(graph);
+function reset(isDemo = false) {
+  city = new Simulation(graph, isDemo ? {} : { epoch: Date.now() });
+  monitor = createMonitor();
+  lastScan = -Infinity;
   demo = null;
   credit = 0;
   playing = true;
@@ -38,7 +51,7 @@ function reset() {
 }
 
 function beginDemo() {
-  reset();
+  reset(true);
   speed = 10;
   demo = { act: 0, pauseAt: null, result: null };
   self.postMessage({ type: 'act', act: demo.act, ...acts[demo.act] });
@@ -90,7 +103,7 @@ self.onmessage = ({ data }) => {
         if (demo?.act === acts.length - 1) demo = null;
         playing = !playing;
         break;
-      case 'speed': speed = [1, 5, 10, 30].includes(data.speed) ? data.speed : speed; break;
+      case 'speed': speed = [1, 5, 10, 30, 60].includes(data.speed) ? data.speed : speed; break;
       case 'reset': reset(); break;
       case 'demo': beginDemo(); break;
       case 'manual': demo = null; speed = 5; playing = true; break;
@@ -102,7 +115,9 @@ self.onmessage = ({ data }) => {
         }
         break;
       case 'context': context = data.context; break;
-      case 'close': city.toggleClosure(data.id); break;
+      case 'road-capacity': city.setRoadCapacity(data.id, data.ratio); break;
+      case 'flood-area': city.setFloodArea(data.bounds); lastScan = -Infinity; break;
+      case 'close': lastScan = -Infinity; city.toggleClosure(data.id); break;
       case 'obstruction': city.obstruction = city.obstruction === data.id ? null : data.id; break;
       case 'parameter':
         if (data.name === 'rain') city.setRain(data.value);
@@ -112,6 +127,16 @@ self.onmessage = ({ data }) => {
       case 'school':
         if (!city.triggerSchool(data.site)) self.postMessage({ type: 'notice', text: 'A school pickup is already active. Reset to start another.' });
         break;
+      case 'accessibility':
+        self.postMessage({ type: 'accessibility', requestId: data.requestId, result: inspectAccessibility(city, data.input) });
+        break;
+      case 'dispatch-nearest': {
+        const destination = inspectAccessibility(city, { origin: data.from }).hospitals[0];
+        if (!destination || !city.sendAmbulance(data.from, destination.id)) {
+          self.postMessage({ type: 'notice', text: 'No dispatch started. Check the active mission and hospital access.' });
+        } else self.postMessage({ type: 'notice', text: 'Simulated dispatch to ' + destination.name });
+        break;
+      }
       case 'dispatch':
         if (!city.sendAmbulance(data.from, data.to)) self.postMessage({ type: 'notice', text: 'Dispatch unavailable. Check the route or the active mission.' });
         break;

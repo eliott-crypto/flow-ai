@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createGzip } from 'node:zlib';
+import { roadWaterFeed, trafficFeed, weatherFeed } from './src/live-data.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixed = new Map([
@@ -15,10 +16,14 @@ const fixed = new Map([
   ['/data/roads.json', ['web/data/bangkok-arterials.json', 'application/json; charset=utf-8']],
 ]);
 
+const readWeather = weatherFeed();
+const readRoadWater = roadWaterFeed();
+const readTraffic = trafficFeed({ key: process.env.TOMTOM_API_KEY });
+
 const csp = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:", "img-src 'self' blob: data: https://server.arcgisonline.com",
-  "connect-src 'self' https://server.arcgisonline.com", "frame-src https://www.youtube-nocookie.com https://www.highwaytraffic.go.th",
+  "worker-src 'self' blob:", "img-src 'self' blob: data: https://server.arcgisonline.com https://tiles.openfreemap.org",
+  "connect-src 'self' https://server.arcgisonline.com https://tiles.openfreemap.org", "frame-src https://www.youtube-nocookie.com https://www.highwaytraffic.go.th",
   "object-src 'none'", "base-uri 'none'",
 ].join('; ');
 
@@ -27,7 +32,17 @@ const server = createServer(async (request, response) => {
     response.writeHead(405, { Allow: 'GET, HEAD' }).end();
     return;
   }
-  const pathname = new URL(request.url, 'http://localhost').pathname;
+  const { pathname, searchParams } = new URL(request.url, 'http://localhost');
+  if (pathname === '/api/weather' || pathname === '/api/road-water' || pathname === '/api/traffic') {
+    const data = pathname === '/api/weather' ? await readWeather() : pathname === '/api/road-water' ? await readRoadWater()
+      : await readTraffic(Number(searchParams.get('lat')), Number(searchParams.get('lon')));
+    const body = JSON.stringify(data);
+    response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    }).end(request.method === 'HEAD' ? undefined : body);
+    return;
+  }
   const file = fixed.get(pathname) ?? (/^\/src\/[a-z-]+\.mjs$/.test(pathname)
     ? ['web' + pathname, 'text/javascript; charset=utf-8'] : null);
   if (!file) {

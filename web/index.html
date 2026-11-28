@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>FLOW Bangkok · Mobility Intelligence</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/vendor/maplibre-gl.css">
@@ -11,31 +11,36 @@
 </head>
 <body>
   <header class="top">
-    <div class="identity"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><strong>FLOW</strong></div>
-    <div class="city-name"><b>Bangkok</b><span>มหานครกรุงเทพ</span></div>
-    <div class="top-status"><span id="imagery-status" class="tag"><i></i> LOADING SATELLITE</span><span class="tag synthetic"><i></i> SIMULATION</span></div>
-    <div class="clock"><b id="clock">15:30:00</b> <span>ICT</span></div>
-    <button id="demo" class="action primary" disabled>Start demo</button>
+    <div class="identity" aria-label="FLOW"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span></div>
+    <div class="city-name"><b>Bangkok Operations</b><span>FLOW · กรุงเทพมหานคร</span></div>
+    <form id="search" class="global-search" role="search">
+      <span class="search-icon" aria-hidden="true"></span>
+      <input id="global-query" type="search" maxlength="150" aria-label="Search districts, roads, or assets" placeholder="Search districts, roads, or assets…" autocomplete="off">
+      <button id="clear-search" class="link-button" type="button" aria-label="Clear search" hidden>×</button>
+      <button type="submit" class="search-enter" aria-label="Search">↵</button><kbd>Ctrl K</kbd>
+    </form>
+    <button id="weather" class="weather" type="button" aria-label="Open live weather observations">
+      <span class="weather-glyph" aria-hidden="true">☁</span><span><b id="weather-value">—</b><small id="weather-description">Checking observations</small></span>
+    </button>
+    <div id="wall-clock" class="clock" title="Current Bangkok time">—</div>
   </header>
   <main id="workspace">
-    <div id="map" aria-label="Interactive Bangkok satellite map"></div>
+    <div id="map" aria-label="Interactive map of Bangkok"></div>
     <div id="load-message" role="status">Loading Bangkok road network…</div>
     <div class="map-vignette" aria-hidden="true"></div>
     <aside class="left panel" aria-label="Map tools">
-      <div class="panel-top"><p class="eyebrow">FLOW / BANGKOK</p><h1>Metro operations</h1></div>
-      <div class="controls-section">
-        <div class="section-label">VIEW</div>
+      <div class="panel-top"><h1>Layers</h1><button type="button" class="action" id="toggle-layers" aria-expanded="false">Layers</button></div>
+      <div class="controls-section"><div id="layer-list"></div></div>
+      <details class="controls-section">
+        <summary>Map view</summary>
         <div class="segmented" id="map-mode" aria-label="Basemap">
-          <button data-mode="satellite" class="active">Satellite</button><button data-mode="night">Night</button><button data-mode="roads">Roads</button>
+          <button data-mode="street" class="active" aria-pressed="true">Street</button><button data-mode="satellite">Satellite</button><button data-mode="night">Night</button><button data-mode="roads">Offline</button>
         </div>
         <div class="map-actions">
           <button class="action" id="tilt">Tilt map</button><button class="action" id="fit">Full metro</button>
         </div>
-      </div>
-      <div class="controls-section">
-        <div class="section-label">INTELLIGENCE LAYERS</div>
-        <div id="layer-list"></div>
-      </div>
+        <span id="imagery-status" class="tag">Loading streets</span>
+      </details>
       <div class="controls-section last">
         <div class="section-label">ANALYSIS AREA</div>
         <button class="action full" id="draw">Select map area</button>
@@ -43,17 +48,24 @@
         <p id="area-status" class="quiet">Greater Bangkok</p>
       </div>
     </aside>
-    <section class="map-status" aria-label="Network metrics">
-      <div><small>IN MOTION</small><strong id="active-count">—</strong><span>vehicles</span></div>
-      <div><small>QUEUED</small><strong id="queue-count">—</strong><span>vehicles</span></div>
-      <div><small>ROAD ACCESS</small><strong id="open-count">—</strong><span>links open</span></div>
-      <div><small>MEAN DELAY</small><strong id="delay-count">—</strong><span>sec / trip</span></div>
-    </section>
     <div class="map-nav" aria-label="Map navigation">
       <button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-out" aria-label="Zoom out">−</button><button id="home" aria-label="Return to Bangkok overview">⌂</button>
     </div>
     <aside class="right panel" aria-label="Intelligence desk">
-      <div class="panel-top desk-title"><div><p class="eyebrow">CITY INTELLIGENCE</p><h2>Analysis desk</h2></div><button id="sources" class="action compact">Sources</button></div>
+      <div class="overview-cards">
+        <section class="summary-card" aria-label="City status">
+          <div class="summary-head"><h2>City status</h2><span class="tag synthetic">Simulation</span></div>
+          <div class="score-layout"><div><strong id="city-score">—</strong><span class="out-of"> / 100</span><small id="score-note">Network model</small></div>
+          <svg id="city-trend" viewBox="0 0 130 48" aria-label="Simulated city status trend" role="img"><path id="trend-fill"></path><path id="trend-line"></path></svg></div>
+        </section>
+        <section class="summary-card map-status" aria-label="Simulated network metrics">
+          <div><small>Vehicles in motion</small><strong id="active-count">—</strong></div>
+          <div><small>Queued vehicles</small><strong id="queue-count">—</strong></div>
+          <div><small>Open road links</small><strong id="open-count">—</strong></div>
+          <div><small>Mean delay · sec/trip</small><strong id="delay-count">—</strong></div>
+        </section>
+      </div>
+      <div class="panel-top desk-title"><h2>Insights</h2><button id="sources" class="action compact">Sources</button></div>
       <nav id="tabs" class="tabs" aria-label="Workspaces"></nav>
       <div id="desk-content" class="desk-scroll"></div>
       <form id="analyst" class="analyst">
@@ -62,19 +74,21 @@
       </form>
     </aside>
     <div class="legend"><span><i class="c-busy"></i>Busy</span><span><i class="c-severe"></i>Severe</span><span><i class="c-closed"></i>Closed</span><span><i class="c-wet"></i>Flood</span><span><i class="c-route"></i>Priority route</span></div>
-    <div class="credits"><span id="coords">13.7640° N · 100.6290° E</span><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a><a id="imagery-credit" href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">© Esri, Maxar, Earthstar Geographics and GIS User Community</a></div>
+    <div class="credits"><a id="street-credit" href="https://openfreemap.org/" target="_blank" rel="noopener" hidden>OpenFreeMap © OpenMapTiles</a><span id="coords">13.7640° N · 100.6290° E</span><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a><a hidden id="imagery-credit" href="https://www.esri.com/en-us/legal/terms/web-site-service" target="_blank" rel="noopener">© Esri, Maxar, Earthstar Geographics and GIS User Community</a></div>
     <div id="toast" role="status" hidden></div>
   </main>
   <footer class="bottom">
     <div class="playback">
       <button id="play" class="action compact" aria-label="Pause simulation">Pause</button><button id="reset" class="action compact">Reset</button>
-      <label for="speed" class="sr-only">Playback speed</label><select id="speed"><option value="1">1×</option><option value="5" selected>5×</option><option value="10">10×</option><option value="30">30×</option></select>
+      <label for="speed" class="sr-only">Playback speed</label><select id="speed"><option value="1">1×</option><option value="5" selected>5×</option><option value="10">10×</option><option value="30">30×</option><option value="60">60×</option></select>
     </div>
+    <div class="clock simulation-clock"><b id="clock">—</b> <span>SIM ICT</span></div>
     <div class="timeline">
       <div class="timeline-label"><span id="timeline-name">SCENARIO CLOCK</span><b id="timeline-time">+00m 00s</b></div>
       <div class="track"><div id="progress"></div><div id="stage-points" aria-hidden="true"></div></div>
     </div>
     <button id="next" class="action compact" hidden>Next act</button>
+    <button id="demo" class="action compact" disabled>Start demo</button>
     <button id="compare" class="action compact" disabled>Compare plans</button>
   </footer>
   <dialog id="modal"><div id="dialog-body"></div></dialog>

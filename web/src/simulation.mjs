@@ -3,6 +3,19 @@ import { distance, SEED, sites, zones } from './geography.mjs';
 const STEP = 4;
 const speedFactors = { car: 1, motorcycle: 1.09, bus: 0.79, emergency: 1.12 };
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const inside = (point, bounds) => !bounds || (point.lon >= bounds[0] && point.lat >= bounds[1] &&
+  point.lon <= bounds[2] && point.lat <= bounds[3]);
+const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Bangkok', weekday: 'short',
+  hour: 'numeric', minute: 'numeric', hourCycle: 'h23' });
+const FIXED_START = Date.UTC(2026, 10, 25, 8, 30);
+
+export function demandProfile(epoch) {
+  const parts = Object.fromEntries(clock.formatToParts(epoch).map(part => [part.type, part.value]));
+  const h = Number(parts.hour) + Number(parts.minute) / 60;
+  const peak = (hour, width) => Math.exp(-(((h - hour) / width) ** 2));
+  if (parts.weekday === 'Sat' || parts.weekday === 'Sun') return 0.35 + 0.78 * peak(14, 5);
+  return 0.33 + 0.36 * peak(13, 5) + 0.79 * peak(8, 1.8) + 0.85 * peak(17.6, 2.2);
+}
 
 class Frontier {
   items = [];
@@ -160,11 +173,18 @@ function locationAt(road, progress) {
 }
 
 export class Simulation {
-  constructor(network, { seed = SEED, populate = true } = {}) {
+  constructor(network, { seed = SEED, populate = true, epoch = FIXED_START } = {}) {
     this.network = network;
     this.seed = seed;
     this.rng = seed >>> 0;
     this.time = 0;
+    this.epoch = epoch;
+    this.demandPeriod = null;
+    this.demandFactor = 1;
+    this.roadCapacity = new Map();
+    this.floodBounds = null;
+    this.floodRoadIDs = new Set();
+    this.expired = 0;
     this.vehicles = [];
     this.pending = [];
     this.hasState = new Set();
@@ -242,7 +262,7 @@ export class Simulation {
 
   admissionLimit(road) {
     const obstruction = this.obstruction === road.id && !this.strategy.clear ? 0.48 : 1;
-    return Math.max(2, Math.floor(road.capacity * this.parameters.capacity * obstruction * (1 - this.wet[road.id] * 0.53)));
+    return Math.max(2, Math.floor(road.capacity * (this.roadCapacity.get(road.id) ?? 1) * this.parameters.capacity * obstruction * (1 - this.wet[road.id] * 0.53)));
   }
 
   route(from, to, kind = 'car', priority = false, variation = 0) {
@@ -272,6 +292,10 @@ export class Simulation {
     this.topology = count ? a + ':' + b + ':' + count : 'dry';
   }
 
+  estimateRoute(path, kind = 'car', priority = false) {
+    return path.reduce((sum, id) => sum + roadTravelCost(this.network, this, this.network.roads[id], kind, priority), 0);
+  }
+
   setRain(value) {
     const intensity = clamp(value, 0, 1);
     if (intensity > 0 && this.rainAt === null) this.rainAt = this.time;
@@ -280,12 +304,29 @@ export class Simulation {
     this.refreshWater();
   }
 
-  refreshWater() {
+  setRoadCapacity(id, ratio) {
+    if (!this.network.roads[id] || !Number.isFinite(ratio)) return;
+    if (ratio === 1) this.roadCapacity.delete(id);
+    else this.roadCapacity.set(id, clamp(ratio, 0.25, 2));
+  }
+
+  setFloodArea(bounds) {
+    if (bounds !== null && (!Array.isArray(bounds) || bounds.length !== 4 || !bounds.every(Number.isFinite))) return;
+    this.floodBounds = bounds;
+    const previous = this.floodRoadIDs;
+    this.floodRoadIDs = new Set(bounds ? this.network.roads.filter(road => !road.bridge && inside(road.midpoint, bounds)).map(road => road.id) : []);
+    this.refreshWater(previous);
+    this.repairDispatch();
+  }
+
+  refreshWater(previous = []) {
     const elapsed = this.rainAt === null ? 0 : clamp((this.time - this.rainAt) / 112, 0, 1);
     this.floodLevel = this.parameters.rain * (0.19 + elapsed * 0.81);
     let changed = false;
-    for (const id of this.network.floodRoads) {
-      this.wet[id] = this.network.roads[id].exposure * this.floodLevel;
+    const update = new Set([...this.network.floodRoads, ...this.floodRoadIDs, ...previous]);
+    for (const id of update) {
+      const exposure = this.network.roads[id].exposure * this.floodLevel;
+      this.wet[id] = Math.max(exposure, this.floodRoadIDs.has(id) ? 0.93 : 0);
       const closed = Number(this.manualClosures.has(id) || this.wet[id] >= this.parameters.closure);
       if (this.closed[id] !== closed) changed = true;
       this.closed[id] = closed;
@@ -347,7 +388,13 @@ export class Simulation {
   }
 
   generate() {
-    this.credit += 3.8 * this.parameters.demand * STEP;
+    const now = this.epoch + this.time * 1000;
+    const period = Math.floor(now / 60000);
+    if (this.demandPeriod !== period) {
+      this.demandPeriod = period;
+      this.demandFactor = demandProfile(now);
+    }
+    this.credit += 3.8 * this.parameters.demand * this.demandFactor * STEP;
     while (this.credit >= 1) {
       this.credit--;
       const from = this.pick(this.network.anchors);
@@ -496,6 +543,10 @@ export class Simulation {
   releasePending() {
     const waiting = [];
     for (const car of this.pending) {
+      if (car.kind !== 'emergency' && this.time - car.born >= 1800) {
+        this.expired++;
+        continue;
+      }
       if (car.attempted !== this.topology && (!car.path.length || this.closed[car.path[0]])) {
         car.attempted = this.topology;
         car.path = car.kind === 'emergency' ? (this.route(car.from, car.to, car.kind, this.strategy.priority) ?? [])
@@ -541,7 +592,7 @@ export class Simulation {
     for (const id of this.hasState) queue += this.queue[id];
     return { time: this.time, active: this.vehicles.length, pending: this.pending.length, completed: this.completed,
       departed: this.departed, meanDelay: this.delay / Math.max(1, this.departed), delay: this.delay,
-      meanTravel: this.travel / Math.max(1, this.completed), queue, exposure: this.exposure,
+      expired: this.expired, meanTravel: this.travel / Math.max(1, this.completed), queue, exposure: this.exposure,
       open: this.network.roads.length - this.closed.reduce((total, closed) => total + closed, 0), throughput: this.completedAt.length,
       schoolArrivals: this.schoolArrivals, schoolWait: this.schoolWait,
       missionSeconds: this.dispatch?.arrived != null ? this.dispatch.arrived - this.dispatch.sent : null };
@@ -555,7 +606,11 @@ export class Simulation {
       motorcycles: this.motorcycles[id], risk: this.risk[id], wet: this.wet[id], closed: Boolean(this.closed[id]),
       manual: this.manualClosures.has(id), occupancy: this.occupancy[id] / this.admissionLimit(road),
       modeledSpeed: road.kph * (1 - 0.73 * clamp(this.occupancy[id] / this.admissionLimit(road), 0, 1)) * (1 - this.wet[id] * 0.48),
-      obstruction: this.obstruction === id && !this.strategy.clear, point: road.midpoint, from: road.a, to: road.b };
+      obstruction: this.obstruction === id && !this.strategy.clear, point: road.midpoint, from: road.a, to: road.b,
+      capacity: this.admissionLimit(road), capacityFactor: this.roadCapacity.get(id) ?? 1,
+      drawnFlood: this.floodRoadIDs.has(id),
+      signal: this.network.nodes[road.b].signal ? { phase: this.signalPhase[road.b], approach: road.axis,
+        queued: this.network.incoming[road.b].reduce((sum, edge) => sum + this.queue[edge], 0) } : null };
   }
 
   districts(bounds) {
@@ -594,32 +649,43 @@ export class Simulation {
     return this.queue[id] * 4 + this.occupancy[id] + this.risk[id] / 12 + this.closed[id] * 25;
   }
 
-  snapshot({ bounds, selectedRoad, details = false } = {}) {
+  snapshot({ bounds, selectedRoad, details = false, viewport } = {}) {
     const reports = this.districts(bounds);
     const roadIDs = new Set(this.hasState);
     for (const id of this.network.floodRoads) if (this.wet[id] > 0.23) roadIDs.add(id);
     for (const id of this.manualClosures) roadIDs.add(id);
+    for (const id of this.floodRoadIDs) roadIDs.add(id);
     if (this.obstruction !== null) roadIDs.add(this.obstruction);
     const roadStates = [...roadIDs].map(id => {
       const road = this.network.roads[id];
       return { id, load: this.occupancy[id] / this.admissionLimit(road), queue: this.queue[id],
         risk: this.risk[id], wet: this.wet[id], closed: Boolean(this.closed[id]), obstruction: this.obstruction === id && !this.strategy.clear };
     });
+    const ambulance = this.vehicles.find(car => car.id === this.dispatch?.id);
+    const remaining = ambulance?.path.slice(ambulance.leg) ?? [];
+    const firstRoad = this.network.roads[remaining[0]];
+    const length = remaining.reduce((sum, id) => sum + this.network.roads[id].length, 0);
     const emergency = this.dispatch && {
-      ...this.dispatch, current: this.vehicles.find(car => car.id === this.dispatch.id)?.path ?? [],
-      position: null,
+      ...this.dispatch, current: remaining, position: null,
+      distanceLeft: firstRoad ? Math.round(length - ambulance.progress) : null,
+      eta: firstRoad && remaining.every(id => !this.closed[id])
+        ? this.estimateRoute(remaining, 'emergency', this.strategy.priority) - ambulance.progress / firstRoad.freeSpeed
+        : null,
     };
     const positions = [];
     for (const car of this.vehicles) {
       if (car.kind !== 'emergency' && (!details || positions.length > 1100)) continue;
       const id = car.path[car.leg];
-      const point = locationAt(this.network.roads[id], car.progress);
+      const road = this.network.roads[id];
+      const point = locationAt(road, car.progress);
+      if (car.kind !== 'emergency' && !inside({ lon: point[0], lat: point[1] }, viewport)) continue;
       if (car.kind === 'emergency' && emergency) emergency.position = point;
-      positions.push({ kind: car.kind, point, id: car.id });
+      positions.push({ kind: car.kind, point, id: car.id, edge: id, progress: car.progress, length: road.length });
     }
     const school = this.school && { site: this.school.site, total: this.school.entries.length,
       released: this.school.entries.filter(entry => entry.released).length, arrived: this.schoolArrivals };
     return { metrics: this.metrics(), reports, roadStates, positions, school, emergency, flood: this.floodLevel,
+      epoch: this.epoch, demandFactor: this.demandFactor, floodBounds: this.floodBounds,
       selectedRoad: this.roadState(selectedRoad), parameters: this.parameters, strategy: this.strategy };
   }
 
